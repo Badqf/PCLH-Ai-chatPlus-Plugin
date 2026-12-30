@@ -40,11 +40,9 @@
     "modpack.install": true,
     "files": {
       "read": [
-        "S:\\mc\\luncher\\plugin\\AI_main\\.minecraft\\versions\\*",
         "..\\.minecraft\\versions\\*"
       ],
       "write": [
-        "S:\\mc\\luncher\\plugin\\AI_main\\.minecraft\\versions\\*",
         "..\\.minecraft\\versions\\*"
       ]
     },

@@ -8,6 +8,7 @@
 Imports System
 Imports System.Collections
 Imports System.Collections.Generic
+Imports System.Diagnostics
 Imports System.IO
 Imports System.IO.Compression
 Imports System.Net
@@ -19,12 +20,26 @@ Imports System.Threading.Tasks
 Imports System.Web.Script.Serialization
 Imports System.Windows
 Imports System.Windows.Controls
+Imports System.Windows.Documents
 Imports System.Windows.Media
+
+''' <summary>一次工具执行的界面追踪记录（仅内存，不影响会话文件格式）。</summary>
+Public Class ToolTraceStep
+    Public Name As String = ""
+    Public DisplayName As String = ""
+    Public ArgsSummary As String = ""
+    Public ResultSummary As String = ""
+    Public IsRunning As Boolean = False
+    Public IsError As Boolean = False
+    Public ElapsedMs As Long = 0
+End Class
 
 ''' <summary>一条对话消息。</summary>
 Public Class ChatMessage
     Public Role As String
     Public Content As String
+    Public Tools As List(Of ToolTraceStep)
+    Public ToolsExpanded As Boolean = False
 End Class
 
 ''' <summary>一个会话的元信息（列表里显示用的那份）。</summary>
@@ -73,8 +88,6 @@ Public Class AiPlusPlugin
     ''' <summary>会话标题（写进会话文件首行）。</summary>
     Private SessionTitle As String = "新对话"
     Private ReadOnly Sessions As New List(Of ChatSession)
-    ''' <summary>改名模式：下一句回车当成新标题，而不是发给模型。</summary>
-    Private RenameMode As Boolean = False
     ''' <summary>
     ''' 会话数量上限（插件设置页可改）。会话文件是纯文本、每条消息都存着，
     ''' 不设上限会一直堆下去；超出时先清空会话、再清最久没动过的。
@@ -92,11 +105,8 @@ Public Class AiPlusPlugin
     ''' <summary>改了还没落盘的草稿 id。</summary>
     Private ReadOnly DraftDirty As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
     Private DraftTimer As System.Windows.Threading.DispatcherTimer
-    ''' <summary>还原草稿 / 改名占位期间屏蔽写回，避免把别人的字串进当前会话。</summary>
+    ''' <summary>还原草稿期间屏蔽写回，避免把别人的字串进当前会话。</summary>
     Private SuppressDraft As Boolean
-    ''' <summary>改名时被标题临时占用前的那份草稿，改完 / 取消要还回输入框。</summary>
-    Private RenameDraft As String = Nothing
-    Private RenameCaret As Integer = 0
 
     Private BaseUrl As String = "https://api.deepseek.com"
     Private ApiKey As String = ""
@@ -176,8 +186,11 @@ Public Class AiPlusPlugin
     Private Busy As Boolean
     Private CurTarget As ChatMessage
     Private CurBubble As StackPanel
+    Private CurToolPanel As StackPanel
     Private ReadOnly Pending As New StringBuilder()
     Private LastFlush As DateTime = DateTime.MinValue
+    Private AutoFollow As Boolean = True
+    Private ChatTall As Boolean = False
 
     ' 用量
     Private LastPromptToks As Integer = 0
@@ -187,19 +200,45 @@ Public Class AiPlusPlugin
 
     Private MsgPanel As StackPanel
     Private Scroller As PCL.MyScrollViewer
+    Private ChatHostGrid As Grid
+    Private JumpBottomBtn As PCL.MyButton
     Private InputBox As TextBox
+    Private InputFrame As Border
+    Private InputPlaceholder As TextBlock
+    Private SlashBar As Border
+    Private SlashPanel As WrapPanel
     Private SendBtn As PCL.MyButton
     Private StopBtn As PCL.MyButton
+    Private SessBtn As PCL.MyButton
+    Private CfgBtn As PCL.MyButton
+    Private HeightBtn As PCL.MyButton
+    Private ClearBtn As PCL.MyButton
+    Private ClearConfirm As Boolean = False
+    Private ClearTimer As System.Windows.Threading.DispatcherTimer
     Private StatusText As TextBlock
     Private UsageText As TextBlock
+    Private CountBadge As Border
+    Private CountBadgeText As TextBlock
     Private CtxGrid As Grid
-    Private ConfPanel As StackPanel
-    Private SessionPanel As StackPanel
+    Private CtxBg As Border
+    Private CtxFill As Border
+    Private ConfPanel As Border
+    Private SessionPanel As Border
     Private SessionList As StackPanel
-    Private CfgBase As TextBox
-    Private CfgKey As TextBox
-    Private CfgModel As TextBox
-    Private CfgCf As TextBox
+    Private RenameBar As Border
+    Private RenameInput As PCL.MyTextBox
+    Private RenameTargetId As String = ""
+    Private CfgBase As PCL.MyTextBox
+    Private CfgModel As PCL.MyTextBox
+    Private CfgKeyBox As PasswordBox
+    Private CfgKeyPlain As TextBox
+    Private CfgKeyVisible As Boolean = False
+    Private CfgCfBox As PasswordBox
+    Private CfgCfPlain As TextBox
+    Private CfgCfVisible As Boolean = False
+    Private CfgTestBtn As PCL.MyButton
+    Private CfgTestText As TextBlock
+    Private CfgTesting As Boolean = False
     ' 工具调用：本轮请求里已收到的 tool_calls（按 index 累积参数片段）
     Private ToolCalls As New List(Of ToolCallReq)
     ' 本次提问内，「工具+参数」的失败次数（见 ExecTool 的重复调用保护），每次发送时清空
@@ -213,8 +252,10 @@ Public Class AiPlusPlugin
     ''' <summary>粗略判断这句话是不是在要求操作启动器。是的话强制模型第一轮必须调工具。</summary>
     Private Function LooksLikeAction(T As String) As Boolean
         If String.IsNullOrWhiteSpace(T) Then Return False
-        Dim Ks() As String = {"读", "日志", "列", "查", "看", "启动", "开", "跑", "追加", "加", "改", "设", "写", "记", "保存", "打开",
-                              "插件", "实例", "版本", "mod", "参数", "jvm", "cpu", "内存", "启动器", "链接", "网址", "记录"}
+        Dim Ks() As String = {"列出", "查看", "读日志", "看日志", "启动", "打开", "追加", "安装", "下载", "搜索", "扫描", "诊断",
+                              "记住", "切换", "启用", "禁用", "开启", "关闭", "保存", "写入", "修改", "设置",
+                              "插件", "实例", "版本", "模组", "mod", "光影", "资源包", "整合包", "崩溃", "日志",
+                              "参数", "jvm", "启动器", "链接", "网址", "agent.md", "mc百科", "modrinth", "curseforge"}
         For Each K In Ks
             If T.IndexOf(K, StringComparison.OrdinalIgnoreCase) >= 0 Then Return True
         Next
@@ -259,11 +300,32 @@ Public Class AiPlusPlugin
 
     Public Sub OnUnload() Implements PCL.IPclPlugin.OnUnload
         Try
-            If Cts IsNot Nothing Then Cts.Cancel()
+            If Cts IsNot Nothing Then
+                Cts.Cancel()
+                Cts.Dispose()
+                Cts = Nothing
+            End If
+        Catch ex As Exception
+        End Try
+        Try
+            If Client IsNot Nothing Then
+                Client.Dispose()
+                Client = Nothing
+            End If
+        Catch ex As Exception
+        End Try
+        Try
+            SyncLock CfSync
+                If CfClient IsNot Nothing Then
+                    CfClient.Dispose()
+                    CfClient = Nothing
+                End If
+            End SyncLock
         Catch ex As Exception
         End Try
         ' 卸载 / 重载插件前把没发出去的草稿落盘，下次打开还在
         Try
+            If ClearTimer IsNot Nothing Then ClearTimer.Stop()
             If DraftTimer IsNot Nothing Then DraftTimer.Stop()
             If InputBox Is Nothing Then
                 FlushDrafts()
@@ -345,6 +407,7 @@ Public Class AiPlusPlugin
         ModelName = GetStr("model", "deepseek-chat")
         CtxLimit = GetInt("contextLimit", 64000)
         WebSearchOn = GetBool("webSearch", True)
+        ChatTall = GetBool("chatTall", False)
         ' 改了接口 / 模型 / 开关，就给被拒过的接口重新试一次的机会
         Dim Sig As String = If(BaseUrl, "") & "|" & If(ModelName, "") & "|" & WebSearchOn.ToString()
         If Not String.Equals(Sig, SearchSig, StringComparison.Ordinal) Then
@@ -434,25 +497,32 @@ Public Class AiPlusPlugin
         Return Value.Substring(0, 4) & "…" & Value.Substring(Value.Length - 4)
     End Function
 
-    ''' <summary>把文本里出现的当前密钥换成掩码——写日志、写历史、报错给用户看之前都要过一遍。</summary>
+    ''' <summary>把文本里出现的密钥换成掩码——写日志、写历史、报错给用户看之前都要过一遍。</summary>
     Private Function Redact(Text As String) As String
         If String.IsNullOrEmpty(Text) Then Return Text
-        If String.IsNullOrEmpty(ApiKey) OrElse ApiKey.Length < 6 Then Return Text
-        Dim Out As String = Text.Replace(ApiKey, MaskSecret(ApiKey))
-        ' 兜底：万一上游把整个 Authorization 头回显出来
-        Dim Bearer As String = "Bearer " & ApiKey
-        If Out.IndexOf(Bearer, StringComparison.OrdinalIgnoreCase) >= 0 Then
-            Out = Out.Replace(Bearer, "Bearer " & MaskSecret(ApiKey))
+        Dim Out As String = Text
+        If Not String.IsNullOrEmpty(ApiKey) AndAlso ApiKey.Length >= 6 Then
+            Out = Out.Replace(ApiKey, MaskSecret(ApiKey))
+            ' 兜底：万一上游把整个 Authorization 头回显出来
+            Dim Bearer As String = "Bearer " & ApiKey
+            If Out.IndexOf(Bearer, StringComparison.OrdinalIgnoreCase) >= 0 Then
+                Out = Out.Replace(Bearer, "Bearer " & MaskSecret(ApiKey))
+            End If
+        End If
+        If Not String.IsNullOrEmpty(CfKey) AndAlso CfKey.Length >= 6 Then
+            Out = Out.Replace(CfKey, MaskSecret(CfKey))
         End If
         Return Out
     End Function
 
     ''' <summary>按当前端点重建 HttpClient：本地地址不走系统代理（避免代理把 127.0.0.1 劫走）。</summary>
     Private Sub RebuildClient()
-        Try
-            If Client IsNot Nothing Then Client.Dispose()
-        Catch ex As Exception
-        End Try
+        If Not Busy Then
+            Try
+                If Client IsNot Nothing Then Client.Dispose()
+            Catch ex As Exception
+            End Try
+        End If
         Dim Handler As New HttpClientHandler()
         If IsLocalEndpoint() Then
             Handler.UseProxy = False
@@ -587,8 +657,7 @@ Public Class AiPlusPlugin
     End Function
 
     Private Function NewSessionId() As String
-        Dim R As New Random()
-        Return Date.Now.ToString("yyyyMMdd-HHmmss") & "-" & R.Next(4096, 65536).ToString("x")
+        Return Date.Now.ToString("yyyyMMdd-HHmmss") & "-" & Guid.NewGuid().ToString("N").Substring(0, 6)
     End Function
 
     Private Function EncodeBody(B As String) As String
@@ -708,7 +777,22 @@ Public Class AiPlusPlugin
                 Sb.Append(EncodeBody(Redact(M.Content)))
                 Sb.Append(Environment.NewLine)
             Next
-            File.WriteAllText(SessionPath(SessionId), Sb.ToString(), New UTF8Encoding(False))
+            Dim TargetPath As String = SessionPath(SessionId)
+            Dim TmpPath As String = TargetPath & ".tmp"
+            File.WriteAllText(TmpPath, Sb.ToString(), New UTF8Encoding(False))
+            Try
+                If File.Exists(TargetPath) Then
+                    File.Replace(TmpPath, TargetPath, Nothing)
+                Else
+                    File.Move(TmpPath, TargetPath)
+                End If
+            Catch exMove As Exception
+                File.Copy(TmpPath, TargetPath, True)
+                Try
+                    If File.Exists(TmpPath) Then File.Delete(TmpPath)
+                Catch exDel As Exception
+                End Try
+            End Try
         Catch ex As Exception
             If Host IsNot Nothing Then Host.LogWarn("保存会话失败：" & ex.Message)
         End Try
@@ -732,7 +816,6 @@ Public Class AiPlusPlugin
             End If
         End If
         SaveSession()
-        RenameMode = False
         Try
             Host.SetSetting("lastSession", SessionId)
         Catch ex As Exception
@@ -754,7 +837,6 @@ Public Class AiPlusPlugin
         SaveDraftNow()
         SaveSession()
         LoadSession(Sid)
-        RenameMode = False
         Try
             Host.SetSetting("lastSession", SessionId)
         Catch ex As Exception
@@ -1296,24 +1378,6 @@ Public Class AiPlusPlugin
         WriteDraft(Sid, "")
     End Sub
 
-    ''' <summary>改名结束 / 取消：把被标题顶掉的那份草稿还回输入框。</summary>
-    Private Sub RestoreRenameDraft()
-        Dim T As String = If(RenameDraft, "")
-        Dim C As Integer = RenameCaret
-        RenameDraft = Nothing
-        If InputBox Is Nothing Then Return
-        SuppressDraft = True
-        Try
-            InputBox.Text = T
-            Try
-                InputBox.CaretIndex = Math.Max(0, Math.Min(C, T.Length))
-            Catch ex As Exception
-            End Try
-        Finally
-            SuppressDraft = False
-        End Try
-    End Sub
-
     ' ==================== 接口实现 ====================
 
     Public Function GetPages() As IEnumerable(Of PCL.PluginPageInfo) Implements PCL.IPclPluginUi.GetPages
@@ -1401,58 +1465,251 @@ Public Class AiPlusPlugin
 
     ' ==================== 卡片 UI ====================
 
+    Private Shared Function MakeBrush(A As Byte, R As Byte, G As Byte, B As Byte) As SolidColorBrush
+        Dim Br As New SolidColorBrush(Color.FromArgb(A, R, G, B))
+        Br.Freeze()
+        Return Br
+    End Function
+
+    Private Function IsDarkTheme() As Boolean
+        Try
+            If Host IsNot Nothing Then Return Host.ThemeIsDark
+        Catch ex As Exception
+        End Try
+        Return False
+    End Function
+
+    Private Function AccentColor() As Color
+        Try
+            If System.Windows.Application.Current IsNot Nothing Then
+                Dim Res = System.Windows.Application.Current.TryFindResource("ColorBrush3")
+                Dim Sb = TryCast(Res, SolidColorBrush)
+                If Sb IsNot Nothing Then Return Sb.Color
+            End If
+        Catch ex As Exception
+        End Try
+        Return Color.FromRgb(59, 130, 246)
+    End Function
+
+    Private Function AccentAlphaBrush(Alpha As Byte) As SolidColorBrush
+        Dim C = AccentColor()
+        Return MakeBrush(Alpha, C.R, C.G, C.B)
+    End Function
+
+    Private Function SubtleSurfaceBrush() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(16, 255, 255, 255), MakeBrush(10, 15, 23, 42))
+    End Function
+
+    Private Function SubtleSurfaceHoverBrush() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(28, 255, 255, 255), MakeBrush(20, 15, 23, 42))
+    End Function
+
+    Private Function SubtleBorderBrush() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(34, 255, 255, 255), MakeBrush(28, 15, 23, 42))
+    End Function
+
+    Private Function UserBubbleBg() As SolidColorBrush
+        Return AccentAlphaBrush(If(IsDarkTheme(), CByte(48), CByte(26)))
+    End Function
+
+    Private Function UserBubbleBorder() As SolidColorBrush
+        Return AccentAlphaBrush(If(IsDarkTheme(), CByte(86), CByte(58)))
+    End Function
+
+    Private Function AssistantBubbleBg() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(14, 255, 255, 255), MakeBrush(9, 15, 23, 42))
+    End Function
+
+    Private Function CodeBg() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(92, 8, 12, 20), MakeBrush(15, 15, 23, 42))
+    End Function
+
+    Private Function CodeHeaderBg() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(52, 0, 0, 0), MakeBrush(24, 15, 23, 42))
+    End Function
+
+    Private Function CodeBorderBrush() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(36, 255, 255, 255), MakeBrush(30, 15, 23, 42))
+    End Function
+
+    Private Function TrackBg() As SolidColorBrush
+        Return If(IsDarkTheme(), MakeBrush(30, 255, 255, 255), MakeBrush(24, 15, 23, 42))
+    End Function
+
+    Private Function ToolDisplayName(Name As String) As String
+        Select Case If(Name, "").Trim().ToLowerInvariant()
+            Case "$web_search" : Return "联网搜索"
+            Case "web_search" : Return "联网搜索"
+            Case "fetch_url" : Return "抓取网页"
+            Case "search_mcmod" : Return "查询 MC百科"
+            Case "list_instances" : Return "列出实例"
+            Case "instance_info" : Return "读取实例信息"
+            Case "select_instance" : Return "切换实例"
+            Case "launch_instance" : Return "启动游戏"
+            Case "append_jvm_args" : Return "追加 JVM 参数"
+            Case "append_game_args" : Return "追加游戏参数"
+            Case "get_pending_args" : Return "查看待生效参数"
+            Case "list_plugins" : Return "列出插件"
+            Case "set_plugin_enabled" : Return "开关插件"
+            Case "list_mods" : Return "列出模组与资源"
+            Case "set_mod_enabled" : Return "开关模组"
+            Case "read_log" : Return "读取游戏日志"
+            Case "global_setting" : Return "读取全局设置"
+            Case "write_note" : Return "写入笔记"
+            Case "open_url" : Return "打开链接"
+            Case "search_modrinth" : Return "搜索 Modrinth"
+            Case "download_modrinth" : Return "下载 Modrinth 内容"
+            Case "search_curseforge" : Return "搜索 CurseForge"
+            Case "check_curseforge" : Return "检查 CurseForge 通路"
+            Case "download_curseforge" : Return "下载 CurseForge 内容"
+            Case "download_mods_batch" : Return "批量下载内容"
+            Case "download_file" : Return "下载直链文件"
+            Case "install_download" : Return "安装已下载内容"
+            Case "list_downloads" : Return "查看下载目录"
+            Case "install_vanilla" : Return "安装原版游戏"
+            Case "list_loaders" : Return "列出加载器版本"
+            Case "install_loader" : Return "安装加载器"
+            Case "open_download_page" : Return "打开下载页"
+            Case "read_conventions" : Return "读取 agent.md"
+            Case "remember_convention" : Return "写入 agent.md"
+            Case "mods_scan" : Return "扫描模组依赖"
+            Case "diagnose_crash" : Return "诊断崩溃"
+            Case "read_instance_file" : Return "读取实例文件"
+            Case Else : Return Name
+        End Select
+    End Function
+
+    Private Sub ToggleDrawer(Target As String)
+        Dim ShowSess As Boolean = (Target = "session") AndAlso (SessionPanel IsNot Nothing AndAlso SessionPanel.Visibility <> Visibility.Visible)
+        Dim ShowConf As Boolean = (Target = "config") AndAlso (ConfPanel IsNot Nothing AndAlso ConfPanel.Visibility <> Visibility.Visible)
+        If SessionPanel IsNot Nothing Then
+            SessionPanel.Visibility = If(ShowSess, Visibility.Visible, Visibility.Collapsed)
+            If ShowSess Then RenderSessions()
+        End If
+        If ConfPanel IsNot Nothing Then
+            ConfPanel.Visibility = If(ShowConf, Visibility.Visible, Visibility.Collapsed)
+        End If
+        If Not ShowSess AndAlso RenameBar IsNot Nothing Then
+            RenameBar.Visibility = Visibility.Collapsed
+            RenameTargetId = ""
+        End If
+        SyncDrawerButtons()
+    End Sub
+
+    Private Sub SyncDrawerButtons()
+        If SessBtn IsNot Nothing AndAlso SessionPanel IsNot Nothing Then
+            SessBtn.ColorType = If(SessionPanel.Visibility = Visibility.Visible, PCL.MyButton.ColorState.Highlight, PCL.MyButton.ColorState.Normal)
+        End If
+        If CfgBtn IsNot Nothing AndAlso ConfPanel IsNot Nothing Then
+            CfgBtn.ColorType = If(ConfPanel.Visibility = Visibility.Visible, PCL.MyButton.ColorState.Highlight, PCL.MyButton.ColorState.Normal)
+        End If
+        If HeightBtn IsNot Nothing Then
+            HeightBtn.Text = If(ChatTall, "紧凑", "展开")
+        End If
+    End Sub
+
+    Private Sub ResetClearConfirm()
+        ClearConfirm = False
+        If ClearTimer IsNot Nothing Then ClearTimer.Stop()
+        If ClearBtn IsNot Nothing Then
+            ClearBtn.Text = "清空"
+            ClearBtn.ColorType = PCL.MyButton.ColorState.Normal
+        End If
+    End Sub
+
     Private Function BuildCard() As Object
         LoadSettings()
 
         Dim Root As New StackPanel With {.Margin = New Thickness(0, 2, 0, 0)}
 
-        ' ---- 顶部状态行 ----
-        Dim TopRow As New StackPanel With {
-            .Orientation = Orientation.Horizontal,
-            .Margin = New Thickness(0, 0, 0, 4)
-        }
-        Dim StatusCol As New StackPanel With {.Width = 238, .Margin = New Thickness(0, 0, 8, 0)}
+        ' ---- 顶部状态栏（响应式 Grid，左右自适应） ----
+        Dim TopGrid As New Grid With {.Margin = New Thickness(0, 0, 0, 6)}
+        TopGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        TopGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        Dim StatusCol As New StackPanel With {.Margin = New Thickness(0, 0, 8, 0), .VerticalAlignment = VerticalAlignment.Center}
+        Dim TitleLine As New StackPanel With {.Orientation = Orientation.Horizontal, .VerticalAlignment = VerticalAlignment.Center}
         StatusText = New TextBlock With {
-            .FontSize = 11,
-            .TextWrapping = TextWrapping.Wrap
+            .FontSize = 13,
+            .FontWeight = FontWeights.SemiBold,
+            .TextTrimming = TextTrimming.CharacterEllipsis,
+            .VerticalAlignment = VerticalAlignment.Center
         }
-        StatusText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
-        StatusCol.Children.Add(StatusText)
+        StatusText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
+        TitleLine.Children.Add(StatusText)
+
+        CountBadgeText = New TextBlock With {
+            .FontSize = 10,
+            .VerticalAlignment = VerticalAlignment.Center
+        }
+        CountBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        CountBadge = New Border With {
+            .CornerRadius = New CornerRadius(8),
+            .Padding = New Thickness(6, 1, 6, 1),
+            .Margin = New Thickness(6, 0, 0, 0),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = SubtleBorderBrush(),
+            .BorderThickness = New Thickness(1),
+            .VerticalAlignment = VerticalAlignment.Center,
+            .Child = CountBadgeText
+        }
+        TitleLine.Children.Add(CountBadge)
+        StatusCol.Children.Add(TitleLine)
 
         UsageText = New TextBlock With {
-            .FontSize = 10,
-            .Margin = New Thickness(0, 1, 0, 0),
-            .TextWrapping = TextWrapping.Wrap
+            .FontSize = 10.5,
+            .Margin = New Thickness(0, 2, 0, 0),
+            .TextTrimming = TextTrimming.CharacterEllipsis
         }
         UsageText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
         StatusCol.Children.Add(UsageText)
-        TopRow.Children.Add(StatusCol)
+        Grid.SetColumn(StatusCol, 0)
+        TopGrid.Children.Add(StatusCol)
 
-        Dim SessBtn As New PCL.MyButton With {.Text = "会话", .Height = 24, .MinWidth = 48, .Margin = New Thickness(0, 0, 6, 0)}
-        AddHandler SessBtn.Click,
+        Dim TopBtns As New StackPanel With {.Orientation = Orientation.Horizontal, .VerticalAlignment = VerticalAlignment.Center}
+        SessBtn = New PCL.MyButton With {.Text = "会话", .Height = 25, .MinWidth = 44, .Margin = New Thickness(0, 0, 4, 0), .TextPadding = New Thickness(8, 0, 8, 0)}
+        AddHandler SessBtn.Click, Sub(sender, e) ToggleDrawer("session")
+        TopBtns.Children.Add(SessBtn)
+
+        CfgBtn = New PCL.MyButton With {.Text = "配置", .Height = 25, .MinWidth = 44, .Margin = New Thickness(0, 0, 4, 0), .TextPadding = New Thickness(8, 0, 8, 0)}
+        AddHandler CfgBtn.Click, Sub(sender, e) ToggleDrawer("config")
+        TopBtns.Children.Add(CfgBtn)
+
+        HeightBtn = New PCL.MyButton With {.Text = If(ChatTall, "紧凑", "展开"), .Height = 25, .MinWidth = 44, .Margin = New Thickness(0, 0, 4, 0), .TextPadding = New Thickness(8, 0, 8, 0), .ToolTip = "切换卡片高度"}
+        AddHandler HeightBtn.Click,
             Sub(sender, e)
-                If SessionPanel Is Nothing Then Return
-                SessionPanel.Visibility = If(SessionPanel.Visibility = Visibility.Visible, Visibility.Collapsed, Visibility.Visible)
-                If SessionPanel.Visibility = Visibility.Visible Then RenderSessions()
+                ChatTall = Not ChatTall
+                Try
+                    Host.SetSetting("chatTall", ChatTall)
+                Catch ex As Exception
+                End Try
+                If Scroller IsNot Nothing Then Scroller.Height = If(ChatTall, 456.0, 276.0)
+                SyncDrawerButtons()
+                ScrollToEnd(False)
             End Sub
-        TopRow.Children.Add(SessBtn)
+        TopBtns.Children.Add(HeightBtn)
 
-        Dim CfgBtn As New PCL.MyButton With {.Text = "配置", .Height = 24, .MinWidth = 48, .Margin = New Thickness(0, 0, 6, 0)}
-        AddHandler CfgBtn.Click,
-            Sub(sender, e)
-                If ConfPanel IsNot Nothing Then
-                    ConfPanel.Visibility = If(ConfPanel.Visibility = Visibility.Visible, Visibility.Collapsed, Visibility.Visible)
-                End If
-            End Sub
-        TopRow.Children.Add(CfgBtn)
-
-        Dim ClearBtn As New PCL.MyButton With {.Text = "清空", .Height = 24, .MinWidth = 48}
+        ClearConfirm = False
+        ClearBtn = New PCL.MyButton With {.Text = "清空", .Height = 25, .MinWidth = 44, .TextPadding = New Thickness(8, 0, 8, 0), .ToolTip = "清空当前会话消息"}
         AddHandler ClearBtn.Click,
             Sub(sender, e)
                 If Busy Then
                     Host.Hint("正在回答，先点「停止」")
                     Return
                 End If
+                If Not ClearConfirm Then
+                    ClearConfirm = True
+                    ClearBtn.Text = "确认?"
+                    ClearBtn.ColorType = PCL.MyButton.ColorState.Red
+                    If ClearTimer Is Nothing Then
+                        ClearTimer = New System.Windows.Threading.DispatcherTimer With {.Interval = TimeSpan.FromSeconds(3)}
+                        AddHandler ClearTimer.Tick, Sub(s2, e2) ResetClearConfirm()
+                    End If
+                    ClearTimer.Stop()
+                    ClearTimer.Start()
+                    Return
+                End If
+                ResetClearConfirm()
                 Messages.Clear()
                 SaveSession()
                 RefreshSessionList()
@@ -1460,53 +1717,22 @@ Public Class AiPlusPlugin
                 RenderSessions()
                 UpdateStatus()
             End Sub
-        TopRow.Children.Add(ClearBtn)
-        Root.Children.Add(TopRow)
+        TopBtns.Children.Add(ClearBtn)
+        Grid.SetColumn(TopBtns, 1)
+        TopGrid.Children.Add(TopBtns)
+        Root.Children.Add(TopGrid)
 
-        ' ---- 会话面板（默认折叠） ----
-        SessionPanel = New StackPanel With {.Visibility = Visibility.Collapsed, .Margin = New Thickness(0, 0, 0, 8)}
-        Dim SessBar As New StackPanel With {.Orientation = Orientation.Horizontal, .Margin = New Thickness(0, 0, 0, 4)}
-        Dim NewBtn As New PCL.MyButton With {.Text = "＋ 新对话", .Height = 24, .MinWidth = 78, .Margin = New Thickness(0, 0, 6, 0)}
-        AddHandler NewBtn.Click, Sub(sender, e) NewSession()
-        SessBar.Children.Add(NewBtn)
-
-        Dim RenBtn As New PCL.MyButton With {.Text = "改名", .Height = 24, .MinWidth = 56, .Margin = New Thickness(0, 0, 6, 0)}
-        AddHandler RenBtn.Click, Sub(sender, e) BeginRename()
-        SessBar.Children.Add(RenBtn)
-
-        Dim ExpBtn As New PCL.MyButton With {.Text = "导出", .Height = 24, .MinWidth = 56}
-        AddHandler ExpBtn.Click, Sub(sender, e) Host.Hint(ExportSession())
-        SessBar.Children.Add(ExpBtn)
-
-        ' 会话多了以后手动减负：只清空的，当前会话和带草稿的不动
-        Dim PruneBtn As New PCL.MyButton With {.Text = "清理空会话", .Height = 24, .MinWidth = 88, .Margin = New Thickness(6, 0, 0, 0)}
-        AddHandler PruneBtn.Click, Sub(sender, e) CleanEmptySessions()
-        SessBar.Children.Add(PruneBtn)
-        SessionPanel.Children.Add(SessBar)
-
-        SessionList = New StackPanel()
-        Dim SessScroll As New PCL.MyScrollViewer With {
-            .Height = 120,
-            .VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            .HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            .Padding = New Thickness(0, 0, 4, 0),
-            .Content = SessionList
-        }
-        HookWheel(SessScroll)
-        SessionPanel.Children.Add(SessScroll)
-        Root.Children.Add(SessionPanel)
-
-        ' ---- 上下文用量条 ----
-        CtxGrid = New Grid With {.Height = 3, .Margin = New Thickness(0, 0, 0, 8)}
-        CtxGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(0, GridUnitType.Star)})
-        CtxGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
-        Dim CtxBg As New Border With {
+        ' ---- 上下文用量条（细圆角轨道） ----
+        CtxGrid = New Grid With {.Height = 4, .Margin = New Thickness(0, 0, 0, 8)}
+        CtxGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(0.0001, GridUnitType.Star)})
+        CtxGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(0.9999, GridUnitType.Star)})
+        CtxBg = New Border With {
             .CornerRadius = New CornerRadius(2),
-            .Background = New SolidColorBrush(Color.FromArgb(26, 255, 255, 255))
+            .Background = TrackBg()
         }
         Grid.SetColumnSpan(CtxBg, 2)
         CtxGrid.Children.Add(CtxBg)
-        Dim CtxFill As New Border With {
+        CtxFill = New Border With {
             .CornerRadius = New CornerRadius(2),
             .HorizontalAlignment = HorizontalAlignment.Stretch
         }
@@ -1515,98 +1741,336 @@ Public Class AiPlusPlugin
         CtxGrid.Children.Add(CtxFill)
         Root.Children.Add(CtxGrid)
 
-        ' ---- 配置面板 ----
-        ConfPanel = New StackPanel With {.Visibility = Visibility.Collapsed, .Margin = New Thickness(0, 0, 0, 8)}
-        CfgBase = New TextBox()
-        CfgKey = New TextBox()
-        CfgModel = New TextBox()
-        CfgCf = New TextBox()
-        ConfPanel.Children.Add(MakeFieldRow("接口", CfgBase, BaseUrl))
-        ConfPanel.Children.Add(MakeFieldRow("密钥", CfgKey, ApiKey))
-        ConfPanel.Children.Add(MakeFieldRow("模型", CfgModel, ModelName))
-        ConfPanel.Children.Add(MakeFieldRow("CF Key（可选）", CfgCf, If(CfKey, "")))
+        ' ---- 会话抽屉（PCL2 嵌套子卡片，默认折叠） ----
+        Dim SessInner As New StackPanel()
+        Dim SessBar As New WrapPanel With {.Margin = New Thickness(0, 0, 0, 6)}
+        Dim NewBtn As New PCL.MyButton With {.Text = "＋ 新对话", .Height = 25, .MinWidth = 76, .Margin = New Thickness(0, 0, 6, 4), .ColorType = PCL.MyButton.ColorState.Highlight}
+        AddHandler NewBtn.Click, Sub(sender, e) NewSession()
+        SessBar.Children.Add(NewBtn)
 
-        Dim QuickRow As New StackPanel With {.Orientation = Orientation.Horizontal, .Margin = New Thickness(0, 2, 0, 6)}
-        Dim DeepSeekBtn As New PCL.MyButton With {.Text = "用 DeepSeek", .Height = 24, .MinWidth = 96, .Margin = New Thickness(0, 0, 6, 0)}
-        AddHandler DeepSeekBtn.Click,
+        Dim RenBtn As New PCL.MyButton With {.Text = "改名", .Height = 25, .MinWidth = 50, .Margin = New Thickness(0, 0, 6, 4)}
+        AddHandler RenBtn.Click, Sub(sender, e) BeginRename(SessionId)
+        SessBar.Children.Add(RenBtn)
+
+        Dim ExpBtn As New PCL.MyButton With {.Text = "导出", .Height = 25, .MinWidth = 50, .Margin = New Thickness(0, 0, 6, 4)}
+        AddHandler ExpBtn.Click, Sub(sender, e) Host.Hint(ExportSession())
+        SessBar.Children.Add(ExpBtn)
+
+        Dim PruneBtn As New PCL.MyButton With {.Text = "清理空会话", .Height = 25, .MinWidth = 80, .Margin = New Thickness(0, 0, 0, 4)}
+        AddHandler PruneBtn.Click, Sub(sender, e) CleanEmptySessions()
+        SessBar.Children.Add(PruneBtn)
+        SessInner.Children.Add(SessBar)
+
+        ' 独立行内改名条（不再借用主聊天输入框）
+        Dim RenGrid As New Grid()
+        RenGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        RenGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+        RenGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+        RenameInput = New PCL.MyTextBox With {
+            .Height = 26,
+            .FontSize = 12,
+            .HintText = "输入新标题，回车保存，Esc 取消",
+            .Margin = New Thickness(0, 0, 6, 0)
+        }
+        AddHandler RenameInput.PreviewKeyDown,
             Sub(sender, e)
-                CfgBase.Text = "https://api.deepseek.com"
-                CfgModel.Text = "deepseek-chat"
+                If e.Key = System.Windows.Input.Key.Enter OrElse e.Key = System.Windows.Input.Key.Return Then
+                    e.Handled = True
+                    CommitInlineRename()
+                ElseIf e.Key = System.Windows.Input.Key.Escape Then
+                    e.Handled = True
+                    CancelInlineRename()
+                End If
             End Sub
-        QuickRow.Children.Add(DeepSeekBtn)
+        Grid.SetColumn(RenameInput, 0)
+        RenGrid.Children.Add(RenameInput)
 
-        Dim OllamaBtn As New PCL.MyButton With {.Text = "用本地 Ollama", .Height = 24, .MinWidth = 104, .Margin = New Thickness(0, 0, 6, 0)}
-        AddHandler OllamaBtn.Click,
+        Dim RenSaveBtn As New PCL.MyButton With {.Text = "保存", .Height = 26, .MinWidth = 48, .Margin = New Thickness(0, 0, 4, 0), .ColorType = PCL.MyButton.ColorState.Highlight}
+        AddHandler RenSaveBtn.Click, Sub(sender, e) CommitInlineRename()
+        Grid.SetColumn(RenSaveBtn, 1)
+        RenGrid.Children.Add(RenSaveBtn)
+
+        Dim RenCancelBtn As New PCL.MyButton With {.Text = "取消", .Height = 26, .MinWidth = 48}
+        AddHandler RenCancelBtn.Click, Sub(sender, e) CancelInlineRename()
+        Grid.SetColumn(RenCancelBtn, 2)
+        RenGrid.Children.Add(RenCancelBtn)
+
+        RenameBar = New Border With {
+            .Visibility = Visibility.Collapsed,
+            .CornerRadius = New CornerRadius(5),
+            .Padding = New Thickness(6, 5, 6, 5),
+            .Margin = New Thickness(0, 0, 0, 6),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = AccentAlphaBrush(90),
+            .BorderThickness = New Thickness(1),
+            .Child = RenGrid
+        }
+        SessInner.Children.Add(RenameBar)
+
+        SessionList = New StackPanel()
+        Dim SessScroll As New PCL.MyScrollViewer With {
+            .MaxHeight = 148,
+            .VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            .HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            .Padding = New Thickness(0, 0, 4, 0),
+            .Content = SessionList
+        }
+        HookWheel(SessScroll)
+        SessInner.Children.Add(SessScroll)
+
+        SessionPanel = New Border With {
+            .Visibility = Visibility.Collapsed,
+            .CornerRadius = New CornerRadius(6),
+            .Padding = New Thickness(10, 8, 10, 8),
+            .Margin = New Thickness(0, 0, 0, 8),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = SubtleBorderBrush(),
+            .BorderThickness = New Thickness(1),
+            .Child = SessInner
+        }
+        Root.Children.Add(SessionPanel)
+
+        ' ---- 配置抽屉（PCL2 嵌套子卡片，默认折叠） ----
+        Dim ConfInner As New StackPanel()
+        Dim PresetLabel As New TextBlock With {
+            .Text = "快捷预设",
+            .FontSize = 11,
+            .Margin = New Thickness(0, 0, 0, 4)
+        }
+        PresetLabel.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        ConfInner.Children.Add(PresetLabel)
+
+        Dim PresetRow As New WrapPanel With {.Margin = New Thickness(0, 0, 0, 6)}
+        PresetRow.Children.Add(MakePresetButton("DeepSeek", "https://api.deepseek.com", "deepseek-chat", False))
+        PresetRow.Children.Add(MakePresetButton("智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5", False))
+        PresetRow.Children.Add(MakePresetButton("Kimi", "https://api.moonshot.cn/v1", "kimi-k2", False))
+        PresetRow.Children.Add(MakePresetButton("通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", False))
+        PresetRow.Children.Add(MakePresetButton("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", False))
+        PresetRow.Children.Add(MakePresetButton("Ollama", "http://127.0.0.1:11434/v1", "qwen2.5", True))
+        ConfInner.Children.Add(PresetRow)
+
+        CfgBase = New PCL.MyTextBox With {.HintText = "例如 https://api.deepseek.com"}
+        CfgModel = New PCL.MyTextBox With {.HintText = "例如 deepseek-chat"}
+        CfgBase.Text = If(BaseUrl, "")
+        CfgModel.Text = If(ModelName, "")
+
+        CfgKeyBox = New PasswordBox()
+        CfgKeyPlain = New TextBox()
+        CfgKeyVisible = False
+        CfgCfBox = New PasswordBox()
+        CfgCfPlain = New TextBox()
+        CfgCfVisible = False
+
+        ConfInner.Children.Add(MakeFieldRow("接口地址", CfgBase))
+        ConfInner.Children.Add(MakeSecretRow("API Key", CfgKeyBox, CfgKeyPlain, ApiKey, False))
+        ConfInner.Children.Add(MakeFieldRow("模型名称", CfgModel))
+        ConfInner.Children.Add(MakeSecretRow("CF Key（可选）", CfgCfBox, CfgCfPlain, If(CfKey, ""), True))
+
+        CfgTestText = New TextBlock With {
+            .FontSize = 11,
+            .TextWrapping = TextWrapping.Wrap,
+            .Margin = New Thickness(0, 2, 0, 6),
+            .Visibility = Visibility.Collapsed
+        }
+        CfgTestText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        ConfInner.Children.Add(CfgTestText)
+
+        Dim SaveRow As New Grid With {.Margin = New Thickness(0, 2, 0, 0)}
+        SaveRow.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+        SaveRow.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        SaveRow.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        CfgTestBtn = New PCL.MyButton With {.Text = "测试连接", .Height = 26, .MinWidth = 72}
+        AddHandler CfgTestBtn.Click, Sub(sender, e) TestConnectionAsync()
+        Grid.SetColumn(CfgTestBtn, 0)
+        SaveRow.Children.Add(CfgTestBtn)
+
+        Dim SaveBtns As New StackPanel With {.Orientation = Orientation.Horizontal}
+        Dim CancelCfgBtn As New PCL.MyButton With {.Text = "收起", .Height = 26, .MinWidth = 50, .Margin = New Thickness(0, 0, 6, 0)}
+        AddHandler CancelCfgBtn.Click,
             Sub(sender, e)
-                CfgBase.Text = "http://127.0.0.1:11434/v1"
-                CfgModel.Text = "qwen2.5"
-                CfgKey.Text = ""
+                ConfPanel.Visibility = Visibility.Collapsed
+                SyncDrawerButtons()
             End Sub
-        QuickRow.Children.Add(OllamaBtn)
+        SaveBtns.Children.Add(CancelCfgBtn)
 
-        Dim SaveBtn As New PCL.MyButton With {.Text = "保存", .Height = 24, .MinWidth = 56}
+        Dim SaveBtn As New PCL.MyButton With {.Text = "保存", .Height = 26, .MinWidth = 56, .ColorType = PCL.MyButton.ColorState.Highlight}
         AddHandler SaveBtn.Click,
             Sub(sender, e)
                 BaseUrl = If(CfgBase.Text, "").Trim()
-                ApiKey = If(CfgKey.Text, "").Trim()
+                ApiKey = ReadSecretValue(CfgKeyBox, CfgKeyPlain, CfgKeyVisible)
                 ModelName = If(CfgModel.Text, "").Trim()
                 If ModelName.Length = 0 Then ModelName = "deepseek-chat"
-                CfKey = If(CfgCf.Text, "").Trim()
+                CfKey = ReadSecretValue(CfgCfBox, CfgCfPlain, CfgCfVisible)
                 SaveSettings()
                 UpdateStatus()
+                ConfPanel.Visibility = Visibility.Collapsed
+                SyncDrawerButtons()
                 Host.Hint("AI 助手配置已保存")
             End Sub
-        QuickRow.Children.Add(SaveBtn)
-        ConfPanel.Children.Add(QuickRow)
+        SaveBtns.Children.Add(SaveBtn)
+        Grid.SetColumn(SaveBtns, 2)
+        SaveRow.Children.Add(SaveBtns)
+        ConfInner.Children.Add(SaveRow)
+
+        ConfPanel = New Border With {
+            .Visibility = Visibility.Collapsed,
+            .CornerRadius = New CornerRadius(6),
+            .Padding = New Thickness(10, 8, 10, 8),
+            .Margin = New Thickness(0, 0, 0, 8),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = SubtleBorderBrush(),
+            .BorderThickness = New Thickness(1),
+            .Child = ConfInner
+        }
         Root.Children.Add(ConfPanel)
 
-        ' ---- 对话区 ----
-        MsgPanel = New StackPanel()
+        ' ---- 对话区（带悬浮「回到最新」胶囊） ----
+        ChatHostGrid = New Grid()
+        MsgPanel = New StackPanel With {.Margin = New Thickness(0, 2, 0, 2)}
         Scroller = New PCL.MyScrollViewer With {
-            .Height = 258,
+            .Height = If(ChatTall, 456.0, 276.0),
             .VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             .HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             .Padding = New Thickness(0, 0, 4, 0),
             .Content = MsgPanel
         }
+        AddHandler Scroller.ScrollChanged,
+            Sub(sender, e)
+                Dim Gap As Double = Scroller.ScrollableHeight - Scroller.VerticalOffset
+                If Gap > 48.0 Then
+                    AutoFollow = False
+                    If JumpBottomBtn IsNot Nothing Then JumpBottomBtn.Visibility = Visibility.Visible
+                Else
+                    AutoFollow = True
+                    If JumpBottomBtn IsNot Nothing Then JumpBottomBtn.Visibility = Visibility.Collapsed
+                End If
+            End Sub
         HookWheel(Scroller)
-        Root.Children.Add(Scroller)
+        ChatHostGrid.Children.Add(Scroller)
 
-        ' ---- 输入区 ----
+        JumpBottomBtn = New PCL.MyButton With {
+            .Text = "↓ 回到最新",
+            .Height = 24,
+            .MinWidth = 78,
+            .TextPadding = New Thickness(8, 0, 8, 0),
+            .ColorType = PCL.MyButton.ColorState.Highlight,
+            .HorizontalAlignment = HorizontalAlignment.Right,
+            .VerticalAlignment = VerticalAlignment.Bottom,
+            .Margin = New Thickness(0, 0, 12, 8),
+            .Visibility = Visibility.Collapsed
+        }
+        AddHandler JumpBottomBtn.Click,
+            Sub(sender, e)
+                AutoFollow = True
+                JumpBottomBtn.Visibility = Visibility.Collapsed
+                ScrollToEnd(True)
+            End Sub
+        ChatHostGrid.Children.Add(JumpBottomBtn)
+        Root.Children.Add(ChatHostGrid)
+
+        ' ---- 斜杠指令建议条（输入 / 时出现） ----
+        SlashPanel = New WrapPanel()
+        SlashBar = New Border With {
+            .Visibility = Visibility.Collapsed,
+            .CornerRadius = New CornerRadius(5),
+            .Padding = New Thickness(6, 4, 6, 1),
+            .Margin = New Thickness(0, 6, 0, 0),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = SubtleBorderBrush(),
+            .BorderThickness = New Thickness(1),
+            .Child = SlashPanel
+        }
+        Root.Children.Add(SlashBar)
+
+        ' ---- 输入区（PCL2 卡片聚焦边框 + 占位提示 + 自适应高度） ----
+        Dim InputGrid As New Grid()
+        InputPlaceholder = New TextBlock With {
+            .Text = "输入消息，Shift+Enter 换行，输入 / 查看指令…",
+            .FontSize = 13,
+            .Margin = New Thickness(10, 8, 10, 0),
+            .IsHitTestVisible = False,
+            .Opacity = 0.65,
+            .VerticalAlignment = VerticalAlignment.Top
+        }
+        InputPlaceholder.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        InputGrid.Children.Add(InputPlaceholder)
+
         InputBox = New TextBox With {
-            .Height = 54,
+            .MinHeight = 42,
+            .Height = 42,
+            .MaxHeight = 116,
             .AcceptsReturn = True,
             .TextWrapping = TextWrapping.Wrap,
             .VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            .Margin = New Thickness(0, 8, 0, 6)
+            .Background = Brushes.Transparent,
+            .BorderThickness = New Thickness(0),
+            .Padding = New Thickness(10, 7, 10, 7),
+            .FontSize = 13,
+            .VerticalContentAlignment = VerticalAlignment.Top
         }
-        StyleInput(InputBox, 54.0)
+        InputBox.SetResourceReference(TextBox.ForegroundProperty, "ColorBrush1")
+        InputBox.SetResourceReference(TextBox.CaretBrushProperty, "ColorBrush1")
 
-        ' 用 handledEventsToo:=True 注册（VB 的 AddHandler 语句没这个参数，只能调方法）：
-        ' AcceptsReturn 的 TextBox 会先在类处理器里把回车吃掉。
         InputBox.AddHandler(System.Windows.Input.Keyboard.PreviewKeyDownEvent, New System.Windows.Input.KeyEventHandler(AddressOf InputBox_KeyDown), True)
         InputBox.AddHandler(System.Windows.Input.Keyboard.KeyDownEvent, New System.Windows.Input.KeyEventHandler(AddressOf InputBox_KeyDown), True)
-        ' 跟踪输入法组字：组字中的回车是「上屏」，不能当发送
         InputBox.AddHandler(System.Windows.Input.TextCompositionManager.TextInputStartEvent, New System.Windows.Input.TextCompositionEventHandler(AddressOf InputImeStart), True)
         InputBox.AddHandler(System.Windows.Input.TextCompositionManager.TextInputUpdateEvent, New System.Windows.Input.TextCompositionEventHandler(AddressOf InputImeStart), True)
         InputBox.AddHandler(System.Windows.Input.TextCompositionManager.TextInputEvent, New System.Windows.Input.TextCompositionEventHandler(AddressOf InputImeDone), True)
-        ' 草稿：边打边记（内存），离开输入框 / 卡片被重建时落盘
-        AddHandler InputBox.TextChanged, Sub(sender, e) DraftChanged()
+        AddHandler InputBox.TextChanged,
+            Sub(sender, e)
+                DraftChanged()
+                UpdateInputVisuals()
+            End Sub
+        AddHandler InputBox.GotFocus,
+            Sub(sender, e)
+                If InputFrame IsNot Nothing Then InputFrame.BorderBrush = AccentAlphaBrush(180)
+            End Sub
         AddHandler InputBox.LostFocus,
             Sub(sender, e)
+                If InputFrame IsNot Nothing Then InputFrame.BorderBrush = SubtleBorderBrush()
                 Try
                     SaveDraftNow()
                 Catch ex As Exception
                 End Try
             End Sub
-        Root.Children.Add(InputBox)
+        InputGrid.Children.Add(InputBox)
 
-        Dim BtnRow As New StackPanel With {.Orientation = Orientation.Horizontal}
-        SendBtn = New PCL.MyButton With {.Text = "发送", .Height = 28, .MinWidth = 76, .Margin = New Thickness(0, 0, 6, 0)}
-        AddHandler SendBtn.Click, Sub(sender, e) Send()
-        BtnRow.Children.Add(SendBtn)
+        InputFrame = New Border With {
+            .CornerRadius = New CornerRadius(6),
+            .Margin = New Thickness(0, 8, 0, 6),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = SubtleBorderBrush(),
+            .BorderThickness = New Thickness(1),
+            .Child = InputGrid
+        }
+        Root.Children.Add(InputFrame)
 
-        StopBtn = New PCL.MyButton With {.Text = "停止", .Height = 28, .MinWidth = 76, .Margin = New Thickness(0, 0, 10, 0), .IsEnabled = False}
+        ' ---- 底部操作栏 ----
+        Dim BtnGrid As New Grid()
+        BtnGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        BtnGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        Dim Tip As New TextBlock With {
+            .Text = "Enter 发送 · Shift+Enter 换行 · / 指令",
+            .FontSize = 11,
+            .VerticalAlignment = VerticalAlignment.Center,
+            .TextTrimming = TextTrimming.CharacterEllipsis,
+            .Margin = New Thickness(2, 0, 8, 0)
+        }
+        Tip.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        Grid.SetColumn(Tip, 0)
+        BtnGrid.Children.Add(Tip)
+
+        Dim ActionBtns As New StackPanel With {.Orientation = Orientation.Horizontal}
+        StopBtn = New PCL.MyButton With {
+            .Text = "停止",
+            .Height = 28,
+            .MinWidth = 68,
+            .Margin = New Thickness(0, 0, 6, 0),
+            .ColorType = PCL.MyButton.ColorState.Red,
+            .Visibility = Visibility.Collapsed
+        }
         AddHandler StopBtn.Click,
             Sub(sender, e)
                 Try
@@ -1614,26 +2078,49 @@ Public Class AiPlusPlugin
                 Catch ex As Exception
                 End Try
             End Sub
-        BtnRow.Children.Add(StopBtn)
+        ActionBtns.Children.Add(StopBtn)
 
-        Dim Tip As New TextBlock With {
-            .Text = "Enter 发送 · /help 看指令",
-            .FontSize = 11,
-            .VerticalAlignment = VerticalAlignment.Center
+        SendBtn = New PCL.MyButton With {
+            .Text = "发送",
+            .Height = 28,
+            .MinWidth = 72,
+            .ColorType = PCL.MyButton.ColorState.Highlight
         }
-        Tip.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
-        BtnRow.Children.Add(Tip)
-        Root.Children.Add(BtnRow)
+        AddHandler SendBtn.Click, Sub(sender, e) Send()
+        ActionBtns.Children.Add(SendBtn)
+        Grid.SetColumn(ActionBtns, 1)
+        BtnGrid.Children.Add(ActionBtns)
+        Root.Children.Add(BtnGrid)
 
+        AutoFollow = True
         RenderAll()
         RenderSessions()
-        ' 卡片重建（切页回来 / 插件重载）时把没发出去的草稿铺回去
         ApplyDraft()
-        ' 重建等于改名流程被打断：别让下一句回车把草稿当成新标题
-        If RenameMode Then RenameMode = False
-        RenameDraft = Nothing
+        UpdateInputVisuals()
+        SetBusyUi(Busy)
+        SyncDrawerButtons()
         UpdateStatus()
         Return Root
+    End Function
+
+    Private Function MakePresetButton(Title As String, Url As String, Model As String, ClearKey As Boolean) As PCL.MyButton
+        Dim B As New PCL.MyButton With {
+            .Text = Title,
+            .Height = 22,
+            .MinWidth = 44,
+            .TextPadding = New Thickness(8, 0, 8, 0),
+            .Margin = New Thickness(0, 0, 4, 4)
+        }
+        AddHandler B.Click,
+            Sub(sender, e)
+                If CfgBase IsNot Nothing Then CfgBase.Text = Url
+                If CfgModel IsNot Nothing Then CfgModel.Text = Model
+                If ClearKey Then
+                    SetSecretValue(CfgKeyBox, CfgKeyPlain, "")
+                End If
+                If CfgTestText IsNot Nothing Then CfgTestText.Visibility = Visibility.Collapsed
+            End Sub
+        Return B
     End Function
 
     ''' <summary>往上找最近的外层 ScrollViewer（就是宿主页面的滚动器）。</summary>
@@ -1721,35 +2208,278 @@ Public Class AiPlusPlugin
                 End Sub), True)
     End Sub
 
-    ''' <summary>普通 TextBox 是系统白底，统一贴到卡片配色。</summary>
-    Private Sub StyleInput(Box As TextBox, H As Double)
-        If Box Is Nothing Then Return
-        Box.Height = H
-        Box.Background = New SolidColorBrush(Color.FromArgb(18, 255, 255, 255))
-        Box.BorderBrush = New SolidColorBrush(Color.FromArgb(40, 255, 255, 255))
-        Box.BorderThickness = New Thickness(1)
-        Box.Padding = New Thickness(8, 4, 8, 4)
-        Box.FontSize = 13
-        Box.VerticalContentAlignment = If(H > 40, VerticalAlignment.Top, VerticalAlignment.Center)
-        Box.SetResourceReference(TextBox.ForegroundProperty, "ColorBrush1")
-        Box.SetResourceReference(TextBox.CaretBrushProperty, "ColorBrush1")
-    End Sub
-    Private Function MakeFieldRow(Label As String, Box As TextBox, Initial As String) As StackPanel
-        Dim Row As New StackPanel With {.Orientation = Orientation.Horizontal, .Margin = New Thickness(0, 0, 0, 4)}
+    Private Function MakeFieldRow(Label As String, Box As PCL.MyTextBox) As Grid
+        Dim Row As New Grid With {.Margin = New Thickness(0, 0, 0, 5)}
+        Row.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(92)})
+        Row.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
         Dim Lb As New TextBlock With {
             .Text = Label,
-            .FontSize = 12,
-            .Width = 34,
-            .VerticalAlignment = VerticalAlignment.Center
+            .FontSize = 11.5,
+            .VerticalAlignment = VerticalAlignment.Center,
+            .Margin = New Thickness(0, 0, 6, 0)
         }
         Lb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        Grid.SetColumn(Lb, 0)
         Row.Children.Add(Lb)
-        Box.Text = If(Initial, "")
-        Box.Width = 250
-        StyleInput(Box, 26.0)
+        Box.Height = 26
+        Box.FontSize = 12
+        Box.VerticalContentAlignment = VerticalAlignment.Center
+        Grid.SetColumn(Box, 1)
         Row.Children.Add(Box)
         Return Row
     End Function
+
+    Private Function MakeSecretRow(Label As String, Pwd As PasswordBox, Plain As TextBox, Initial As String, IsCf As Boolean) As Grid
+        Dim Row As New Grid With {.Margin = New Thickness(0, 0, 0, 5)}
+        Row.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(92)})
+        Row.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        Row.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        Dim Lb As New TextBlock With {
+            .Text = Label,
+            .FontSize = 11.5,
+            .VerticalAlignment = VerticalAlignment.Center,
+            .Margin = New Thickness(0, 0, 6, 0)
+        }
+        Lb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        Grid.SetColumn(Lb, 0)
+        Row.Children.Add(Lb)
+
+        Dim HostBox As New Grid()
+        Pwd.Height = 26
+        Pwd.FontSize = 12
+        Pwd.Padding = New Thickness(6, 0, 6, 0)
+        Pwd.VerticalContentAlignment = VerticalAlignment.Center
+        Pwd.Background = SubtleSurfaceBrush()
+        Pwd.BorderBrush = SubtleBorderBrush()
+        Pwd.BorderThickness = New Thickness(1)
+        Pwd.SetResourceReference(PasswordBox.ForegroundProperty, "ColorBrush1")
+        Pwd.Password = If(Initial, "")
+
+        Plain.Height = 26
+        Plain.FontSize = 12
+        Plain.Padding = New Thickness(6, 0, 6, 0)
+        Plain.VerticalContentAlignment = VerticalAlignment.Center
+        Plain.Background = SubtleSurfaceBrush()
+        Plain.BorderBrush = SubtleBorderBrush()
+        Plain.BorderThickness = New Thickness(1)
+        Plain.SetResourceReference(TextBox.ForegroundProperty, "ColorBrush1")
+        Plain.SetResourceReference(TextBox.CaretBrushProperty, "ColorBrush1")
+        Plain.Text = If(Initial, "")
+        Plain.Visibility = Visibility.Collapsed
+
+        HostBox.Children.Add(Pwd)
+        HostBox.Children.Add(Plain)
+        Grid.SetColumn(HostBox, 1)
+        Row.Children.Add(HostBox)
+
+        Dim ToggleBtn As New PCL.MyButton With {
+            .Text = "显",
+            .Height = 26,
+            .MinWidth = 30,
+            .TextPadding = New Thickness(6, 0, 6, 0),
+            .Margin = New Thickness(4, 0, 0, 0),
+            .ToolTip = "显示或隐藏密钥"
+        }
+        AddHandler ToggleBtn.Click,
+            Sub(sender, e)
+                Dim NowVisible As Boolean
+                If IsCf Then
+                    CfgCfVisible = Not CfgCfVisible
+                    NowVisible = CfgCfVisible
+                Else
+                    CfgKeyVisible = Not CfgKeyVisible
+                    NowVisible = CfgKeyVisible
+                End If
+                If NowVisible Then
+                    Plain.Text = Pwd.Password
+                    Pwd.Visibility = Visibility.Collapsed
+                    Plain.Visibility = Visibility.Visible
+                    ToggleBtn.Text = "隐"
+                Else
+                    Pwd.Password = Plain.Text
+                    Plain.Visibility = Visibility.Collapsed
+                    Pwd.Visibility = Visibility.Visible
+                    ToggleBtn.Text = "显"
+                End If
+            End Sub
+        Grid.SetColumn(ToggleBtn, 2)
+        Row.Children.Add(ToggleBtn)
+        Return Row
+    End Function
+
+    Private Function ReadSecretValue(Pwd As PasswordBox, Plain As TextBox, Visible As Boolean) As String
+        If Visible AndAlso Plain IsNot Nothing Then Return If(Plain.Text, "").Trim()
+        If Pwd IsNot Nothing Then Return If(Pwd.Password, "").Trim()
+        Return ""
+    End Function
+
+    Private Sub SetSecretValue(Pwd As PasswordBox, Plain As TextBox, Val As String)
+        Dim S As String = If(Val, "")
+        If Pwd IsNot Nothing Then Pwd.Password = S
+        If Plain IsNot Nothing Then Plain.Text = S
+    End Sub
+
+    Private Sub TestConnectionAsync()
+        If CfgTesting Then Return
+        Dim TestBase As String = If(CfgBase.Text, "").Trim().TrimEnd("/"c)
+        Dim TestKey As String = ReadSecretValue(CfgKeyBox, CfgKeyPlain, CfgKeyVisible)
+        If TestBase.Length = 0 Then
+            ShowCfgTest("请先填写接口地址", False)
+            Return
+        End If
+        Dim IsLocal As Boolean = TestBase.ToLowerInvariant().Contains("127.0.0.1") OrElse TestBase.ToLowerInvariant().Contains("localhost")
+        If TestKey.Length = 0 AndAlso Not IsLocal Then
+            ShowCfgTest("请先填写 API Key（本地 Ollama 可留空）", False)
+            Return
+        End If
+        Dim ProbeUrl As String = TestBase
+        If ProbeUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase) Then
+            ProbeUrl = ProbeUrl.Substring(0, ProbeUrl.Length - "/chat/completions".Length)
+        End If
+        ProbeUrl &= "/models"
+
+        CfgTesting = True
+        If CfgTestBtn IsNot Nothing Then
+            CfgTestBtn.IsEnabled = False
+            CfgTestBtn.Text = "测试中…"
+        End If
+        ShowCfgTest("正在连接 " & ProbeUrl & " …", True)
+
+        Task.Run(Async Function() As Task
+                     Dim Ok As Boolean = False
+                     Dim Msg As String = ""
+                     Dim Sw As Stopwatch = Stopwatch.StartNew()
+                     Try
+                         Dim Handler As New HttpClientHandler()
+                         If IsLocal Then
+                             Handler.UseProxy = False
+                             Handler.Proxy = Nothing
+                         End If
+                         Using Cli As New HttpClient(Handler)
+                             Cli.Timeout = TimeSpan.FromSeconds(10)
+                             Dim Req As New HttpRequestMessage(HttpMethod.Get, ProbeUrl)
+                             If TestKey.Length > 0 Then
+                                 Req.Headers.TryAddWithoutValidation("Authorization", "Bearer " & TestKey)
+                             End If
+                             Using Resp = Await Cli.SendAsync(Req).ConfigureAwait(False)
+                                 Sw.Stop()
+                                 Dim Code As Integer = CInt(Resp.StatusCode)
+                                 If Resp.IsSuccessStatusCode Then
+                                     Ok = True
+                                     Msg = "连接成功（HTTP " & Code & " · " & Sw.ElapsedMilliseconds & "ms）"
+                                 ElseIf Code = 401 OrElse Code = 403 Then
+                                     Msg = "鉴权失败（HTTP " & Code & "），请检查 API Key"
+                                 ElseIf Code = 404 Then
+                                     Ok = True
+                                     Msg = "端点可达（无 /models 接口，HTTP 404 · " & Sw.ElapsedMilliseconds & "ms）"
+                                 Else
+                                     Msg = "返回异常 HTTP " & Code & "（" & Sw.ElapsedMilliseconds & "ms）"
+                                 End If
+                             End Using
+                         End Using
+                     Catch ex As Exception
+                         Sw.Stop()
+                         Dim Inner = If(ex.InnerException IsNot Nothing, ex.InnerException.Message, ex.Message)
+                         Msg = "连接失败：" & Shorten(Redact(Inner), 80)
+                     End Try
+                     If Host IsNot Nothing Then
+                         Host.RunInUi(
+                             Sub()
+                                 CfgTesting = False
+                                 If CfgTestBtn IsNot Nothing Then
+                                     CfgTestBtn.IsEnabled = True
+                                     CfgTestBtn.Text = "测试连接"
+                                 End If
+                                 ShowCfgTest(If(Ok, "✓ ", "✗ ") & Msg, Ok)
+                             End Sub)
+                     End If
+                 End Function)
+    End Sub
+
+    Private Sub ShowCfgTest(Msg As String, Ok As Boolean)
+        If CfgTestText Is Nothing Then Return
+        CfgTestText.Text = Msg
+        CfgTestText.Visibility = Visibility.Visible
+        If Ok Then
+            CfgTestText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush3")
+        Else
+            CfgTestText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushRedLight")
+        End If
+    End Sub
+
+    Private Sub UpdateInputVisuals()
+        If InputBox Is Nothing Then Return
+        Dim Txt As String = If(InputBox.Text, "")
+        If InputPlaceholder IsNot Nothing Then
+            InputPlaceholder.Visibility = If(Txt.Length = 0, Visibility.Visible, Visibility.Collapsed)
+        End If
+        ' 自适应高度（42~116px）
+        Dim Lines As Integer = 1
+        For Each Ch As Char In Txt
+            If Ch = Convert.ToChar(10) Then Lines += 1
+        Next
+        Dim EstLines As Integer = Math.Max(Lines, CInt(Math.Ceiling(Math.Max(1, Txt.Length) / 26.0)))
+        Dim TargetH As Double = Math.Max(42.0, Math.Min(116.0, 18.0 + EstLines * 20.0))
+        If Math.Abs(InputBox.Height - TargetH) > 1.0 Then InputBox.Height = TargetH
+        UpdateSlashSuggestions(Txt)
+    End Sub
+
+    Private Shared ReadOnly SlashCatalog As String(,) = {
+        {"/instances", "列实例"},
+        {"/launch", "启动游戏"},
+        {"/new", "新对话"},
+        {"/sessions", "会话列表"},
+        {"/agent", "长期约定"},
+        {"/downloads", "已下载"},
+        {"/export", "导出 MD"},
+        {"/clear", "清空"},
+        {"/help", "全部指令"}
+    }
+
+    Private Sub UpdateSlashSuggestions(Txt As String)
+        If SlashBar Is Nothing OrElse SlashPanel Is Nothing Then Return
+        If Not Txt.StartsWith("/", StringComparison.Ordinal) OrElse Txt.Contains(vbLf) Then
+            SlashBar.Visibility = Visibility.Collapsed
+            Return
+        End If
+        Dim Token As String = Txt.Split(" "c)(0).ToLowerInvariant()
+        If Txt.Contains(" ") Then
+            SlashBar.Visibility = Visibility.Collapsed
+            Return
+        End If
+        SlashPanel.Children.Clear()
+        Dim Matched As Integer = 0
+        For I As Integer = 0 To SlashCatalog.GetLength(0) - 1
+            Dim Cmd As String = SlashCatalog(I, 0)
+            Dim Desc As String = SlashCatalog(I, 1)
+            If Token.Length > 1 AndAlso Not Cmd.StartsWith(Token, StringComparison.OrdinalIgnoreCase) Then Continue For
+            Matched += 1
+            Dim B As New PCL.MyButton With {
+                .Text = Cmd & " " & Desc,
+                .Height = 22,
+                .MinWidth = 40,
+                .TextPadding = New Thickness(7, 0, 7, 0),
+                .Margin = New Thickness(0, 0, 4, 3)
+            }
+            Dim PickCmd As String = Cmd
+            AddHandler B.Click,
+                Sub(sender, e)
+                    If InputBox Is Nothing Then Return
+                    If PickCmd = "/launch" Then
+                        InputBox.Text = PickCmd & " "
+                        InputBox.CaretIndex = InputBox.Text.Length
+                        InputBox.Focus()
+                    Else
+                        InputBox.Text = PickCmd
+                        SlashBar.Visibility = Visibility.Collapsed
+                        Send()
+                    End If
+                End Sub
+            SlashPanel.Children.Add(B)
+        Next
+        SlashBar.Visibility = If(Matched > 0, Visibility.Visible, Visibility.Collapsed)
+    End Sub
 
     ''' <summary>输入法正在组字（拼音还没上屏）。</summary>
     Private ImeComposing As Boolean
@@ -1763,19 +2493,8 @@ Public Class AiPlusPlugin
     End Sub
 
     Private Sub InputBox_KeyDown(sender As Object, e As System.Windows.Input.KeyEventArgs)
-        ' 中文输入法开着时，回车会以 ImeProcessed 形式过来，真实按键要看 ImeProcessedKey；
-        ' 小键盘回车是 Key.Enter，主键盘是 Key.Return，两个都得认。
         Dim K = If(e.Key = System.Windows.Input.Key.ImeProcessed, e.ImeProcessedKey, e.Key)
-        ' 组字中的回车要留给输入法上屏
         If e.Key = System.Windows.Input.Key.ImeProcessed AndAlso ImeComposing Then Return
-        ' Esc 取消改名
-        If RenameMode AndAlso K = System.Windows.Input.Key.Escape Then
-            RenameMode = False
-            RestoreRenameDraft()
-            e.Handled = True
-            Host.Hint("已取消改名")
-            Return
-        End If
         If (K = System.Windows.Input.Key.Return OrElse K = System.Windows.Input.Key.Enter) AndAlso
            (System.Windows.Input.Keyboard.Modifiers And System.Windows.Input.ModifierKeys.Shift) = 0 Then
             e.Handled = True
@@ -1810,28 +2529,45 @@ Public Class AiPlusPlugin
 
     Private Sub UpdateStatus()
         If StatusText Is Nothing Then Return
-        Dim KeyState As String = "未配置密钥"
-        If ApiKey.Length > 0 Then KeyState = "已配置密钥"
+        Dim KeyState As String = "未配密钥"
+        If ApiKey.Length > 0 Then KeyState = "已配密钥"
         If IsLocalEndpoint() Then KeyState = "本地接口"
-        StatusText.Text = Shorten(If(SessionTitle, "新对话"), 16) & " · " & Messages.Count & " 条" &
-                          SessionCountText() &
-                          If(LastToolCount > 0, " · 工具 " & LastToolCount, "")
+        StatusText.Text = Shorten(If(SessionTitle, "新对话"), 18)
+
+        If CountBadgeText IsNot Nothing Then
+            Dim Badge As String = Messages.Count & " 条"
+            If Sessions.Count >= SessionCap - 5 Then Badge &= " · " & Sessions.Count & "/" & SessionCap
+            CountBadgeText.Text = Badge
+            CountBadgeText.ToolTip = "当前会话 " & Messages.Count & " 条消息" & SessionCountText() &
+                                     If(LastToolCount > 0, " · 上轮调用工具 " & LastToolCount & " 次", "")
+        End If
+
+        Dim Used As Integer = EstimateTokens()
+        Dim Pct As Double = 0
+        If CtxLimit > 0 Then Pct = Math.Min(1.0, Used / CtxLimit)
 
         If UsageText IsNot Nothing Then
-            Dim Used As Integer = EstimateTokens()
-            Dim Pct As Double = 0
-            If CtxLimit > 0 Then Pct = Math.Min(1.0, Used / CtxLimit)
-            UsageText.Text = $"{ModelName} · {KeyState} · 上下文 ≈ {FmtTok(Used)} / {FmtTok(CtxLimit)} ({CInt(Pct * 100)}%)" &
-                             If(LastPromptToks > 0, $" · 上次 ↑{LastPromptToks} ↓{LastCompletionToks}", "")
+            UsageText.Text = $"{ModelName} · {KeyState} · ≈{FmtTok(Used)}/{FmtTok(CtxLimit)} ({CInt(Pct * 100)}%)" &
+                             If(LastPromptToks > 0, $" · ↑{LastPromptToks} ↓{LastCompletionToks}", "")
+            Dim Inst = TryInstance()
+            Dim InstTip As String = If(Inst IsNot Nothing AndAlso Inst.Available, Inst.Name, "未选中实例")
+            UsageText.ToolTip = $"模型：{ModelName}{Environment.NewLine}实例：{InstTip}{Environment.NewLine}上下文估算：{FmtTok(Used)} / {FmtTok(CtxLimit)} ({CInt(Pct * 100)}%)" &
+                                If(LastPromptToks > 0, $"{Environment.NewLine}上轮用量：输入 {LastPromptToks} / 输出 {LastCompletionToks} tokens", "")
         End If
 
         If CtxGrid IsNot Nothing AndAlso CtxGrid.ColumnDefinitions.Count = 2 Then
-            Dim Used As Integer = EstimateTokens()
-            Dim Pct As Double = 0
-            If CtxLimit > 0 Then Pct = Math.Min(1.0, Used / CtxLimit)
-            If Pct < 0.0001 Then Pct = 0.0001
-            CtxGrid.ColumnDefinitions(0).Width = New GridLength(Pct, GridUnitType.Star)
-            CtxGrid.ColumnDefinitions(1).Width = New GridLength(1.0 - Pct, GridUnitType.Star)
+            Dim SafePct As Double = Math.Max(0.0001, Math.Min(1.0, Pct))
+            CtxGrid.ColumnDefinitions(0).Width = New GridLength(SafePct, GridUnitType.Star)
+            CtxGrid.ColumnDefinitions(1).Width = New GridLength(Math.Max(0.0001, 1.0 - SafePct), GridUnitType.Star)
+        End If
+        If CtxFill IsNot Nothing Then
+            If Pct >= 0.9 Then
+                CtxFill.SetResourceReference(Border.BackgroundProperty, "ColorBrushRedLight")
+            ElseIf Pct >= 0.7 Then
+                CtxFill.Background = MakeBrush(255, 217, 119, 6)
+            Else
+                CtxFill.SetResourceReference(Border.BackgroundProperty, "ColorBrush3")
+            End If
         End If
     End Sub
 
@@ -1840,18 +2576,111 @@ Public Class AiPlusPlugin
     Private Sub RenderAll()
         If MsgPanel Is Nothing Then Return
         MsgPanel.Children.Clear()
+        If Busy AndAlso CurTarget IsNot Nothing Then
+            CurBubble = Nothing
+            CurToolPanel = Nothing
+        End If
         If Messages.Count = 0 Then
-            AddTransient("当前会话「" & SessionTitle & "」还没有内容。" & Environment.NewLine &
-                         "第一次用先点「配置」填接口和密钥；「会话」里可以新建 / 切换 / 改名 / 导出。" & Environment.NewLine &
-                         "我能真的操作启动器，也能真的下东西：/instances 列版本、/launch 启动、/download 看已下载……输入 /help 看全部指令。")
+            MsgPanel.Children.Add(BuildWelcomeCard())
             Return
         End If
-        For Each M In Messages
-            If String.IsNullOrWhiteSpace(M.Content) Then Continue For
-            AddBubble(M.Role, M.Content)
+        For Idx As Integer = 0 To Messages.Count - 1
+            Dim M = Messages(Idx)
+            If M Is Nothing Then Continue For
+            Dim IsCurrentStream As Boolean = Busy AndAlso Object.ReferenceEquals(M, CurTarget)
+            If Not IsCurrentStream AndAlso String.IsNullOrWhiteSpace(M.Content) AndAlso (M.Tools Is Nothing OrElse M.Tools.Count = 0) Then Continue For
+            Dim IsLastAssistant As Boolean = (Idx = Messages.Count - 1) AndAlso (M.Role = "assistant")
+            Dim ToolHost As StackPanel = Nothing
+            Dim BodySp As StackPanel = AddBubble(M.Role, M.Content, M, IsLastAssistant, IsCurrentStream, ToolHost)
+            If IsCurrentStream Then
+                CurBubble = BodySp
+                CurToolPanel = ToolHost
+            End If
         Next
-        ScrollToEnd()
+        ScrollToEnd(True)
     End Sub
+
+    Private Function BuildWelcomeCard() As Border
+        Dim Inner As New StackPanel()
+        Dim Head As New Grid With {.Margin = New Thickness(0, 0, 0, 6)}
+        Head.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        Head.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        Dim Title As New TextBlock With {
+            .Text = "AI 助手 Pro",
+            .FontSize = 14,
+            .FontWeight = FontWeights.SemiBold,
+            .VerticalAlignment = VerticalAlignment.Center
+        }
+        Title.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
+        Grid.SetColumn(Title, 0)
+        Head.Children.Add(Title)
+
+        Dim Inst = TryInstance()
+        Dim PillText As String = If(Inst IsNot Nothing AndAlso Inst.Available, Shorten(Inst.Name, 16), ModelName)
+        Dim PillLb As New TextBlock With {.Text = PillText, .FontSize = 10.5}
+        PillLb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush3")
+        Dim Pill As New Border With {
+            .CornerRadius = New CornerRadius(8),
+            .Padding = New Thickness(7, 2, 7, 2),
+            .Background = AccentAlphaBrush(If(IsDarkTheme(), CByte(40), CByte(22))),
+            .BorderBrush = AccentAlphaBrush(65),
+            .BorderThickness = New Thickness(1),
+            .Child = PillLb
+        }
+        Grid.SetColumn(Pill, 1)
+        Head.Children.Add(Pill)
+        Inner.Children.Add(Head)
+
+        Dim Desc As New TextBlock With {
+            .Text = "可以直接管理启动器实例、安装加载器与整合包、搜索下载模组、排查崩溃日志。" & Environment.NewLine &
+                    If(ApiKey.Length = 0 AndAlso Not IsLocalEndpoint(), "首次使用请先点右上角「配置」填写 API Key 或选择本地 Ollama。", "选一个快捷操作开始，或在下方直接提问。"),
+            .FontSize = 12,
+            .LineHeight = 18,
+            .TextWrapping = TextWrapping.Wrap,
+            .Margin = New Thickness(0, 0, 0, 10)
+        }
+        Desc.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        Inner.Children.Add(Desc)
+
+        Dim Chips As New WrapPanel()
+        Chips.Children.Add(MakeWelcomeChip("列出游戏实例", "/instances", True))
+        Chips.Children.Add(MakeWelcomeChip("扫描模组依赖", "帮我扫描当前实例的模组依赖，看看有没有缺前置或重复安装。", False))
+        Chips.Children.Add(MakeWelcomeChip("诊断崩溃日志", "帮我诊断当前实例最近的崩溃报告和日志尾部。", False))
+        Chips.Children.Add(MakeWelcomeChip("查看指令", "/help", True))
+        Inner.Children.Add(Chips)
+
+        Return New Border With {
+            .CornerRadius = New CornerRadius(6),
+            .Padding = New Thickness(12, 10, 12, 10),
+            .Margin = New Thickness(0, 4, 0, 8),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = SubtleBorderBrush(),
+            .BorderThickness = New Thickness(1),
+            .Child = Inner
+        }
+    End Function
+
+    Private Function MakeWelcomeChip(Label As String, Payload As String, IsCmd As Boolean) As PCL.MyButton
+        Dim B As New PCL.MyButton With {
+            .Text = Label,
+            .Height = 25,
+            .MinWidth = 64,
+            .TextPadding = New Thickness(10, 0, 10, 0),
+            .Margin = New Thickness(0, 0, 6, 6)
+        }
+        AddHandler B.Click,
+            Sub(sender, e)
+                If Busy Then Return
+                If IsCmd Then
+                    HandleCommand(Payload)
+                Else
+                    If InputBox IsNot Nothing Then InputBox.Text = Payload
+                    Send()
+                End If
+            End Sub
+        Return B
+    End Function
 
     ''' <summary>重画会话列表（每次增删改都要调）。</summary>
     Private Sub RenderSessions()
@@ -1869,130 +2698,626 @@ Public Class AiPlusPlugin
     End Sub
 
     Private Function SessionRow(S As ChatSession) As FrameworkElement
-        Dim Row As New StackPanel With {.Orientation = Orientation.Horizontal, .Margin = New Thickness(0, 0, 0, 4)}
         Dim IsCur As Boolean = String.Equals(S.Id, SessionId, StringComparison.OrdinalIgnoreCase)
-        Dim Label As String = If(IsCur, "● ", "○ ") & S.Title & "（" & S.Count & " 条）"
-        Dim B As New PCL.MyButton With {
-            .Text = Shorten(Label, 40),
-            .Height = 24,
-            .MinWidth = 208,
-            .Margin = New Thickness(0, 0, 6, 0)
-        }
         Dim Sid As String = S.Id
-        AddHandler B.Click, Sub(sender, e) SwitchSession(Sid)
-        Row.Children.Add(B)
+
+        Dim G As New Grid()
+        G.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(5)})
+        G.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        G.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        Dim Bar As New Border With {
+            .Width = 3,
+            .CornerRadius = New CornerRadius(2),
+            .Margin = New Thickness(0, 4, 2, 4),
+            .Background = If(IsCur, AccentAlphaBrush(230), Brushes.Transparent)
+        }
+        Grid.SetColumn(Bar, 0)
+        G.Children.Add(Bar)
+
+        Dim InfoCol As New StackPanel With {
+            .Margin = New Thickness(4, 3, 4, 3),
+            .VerticalAlignment = VerticalAlignment.Center,
+            .Background = Brushes.Transparent,
+            .Cursor = System.Windows.Input.Cursors.Hand
+        }
+        Dim TitleTb As New TextBlock With {
+            .Text = If(String.IsNullOrWhiteSpace(S.Title), "新对话", S.Title),
+            .FontSize = 12,
+            .FontWeight = If(IsCur, FontWeights.SemiBold, FontWeights.Normal),
+            .TextTrimming = TextTrimming.CharacterEllipsis
+        }
+        TitleTb.SetResourceReference(TextBlock.ForegroundProperty, If(IsCur, "ColorBrush3", "ColorBrush1"))
+        InfoCol.Children.Add(TitleTb)
+
+        Dim SubInfo As String = S.Count & " 条消息"
+        If HasDraft(S.Id) Then SubInfo &= " · 有草稿"
+        Dim SubTb As New TextBlock With {
+            .Text = SubInfo,
+            .FontSize = 10,
+            .Margin = New Thickness(0, 1, 0, 0)
+        }
+        SubTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        InfoCol.Children.Add(SubTb)
+        AddHandler InfoCol.MouseLeftButtonUp, Sub(sender, e) SwitchSession(Sid)
+        Grid.SetColumn(InfoCol, 1)
+        G.Children.Add(InfoCol)
+
+        Dim Actions As New StackPanel With {.Orientation = Orientation.Horizontal, .VerticalAlignment = VerticalAlignment.Center, .Margin = New Thickness(2, 0, 2, 0)}
+        Dim EditBtn As New PCL.MyIconButton With {
+            .Width = 22,
+            .Height = 22,
+            .Logo = PCL.ModBase.Logo.IconButtonEdit,
+            .LogoScale = 0.72,
+            .Theme = PCL.MyIconButton.Themes.Color,
+            .ToolTip = "重命名"
+        }
+        AddHandler EditBtn.Click, Sub(sender, e) BeginRename(Sid)
+        Actions.Children.Add(EditBtn)
+
         If Not IsCur Then
-            Dim Del As New PCL.MyButton With {.Text = "删", .Height = 24, .MinWidth = 36}
-            AddHandler Del.Click, Sub(sender, e) DeleteSession(Sid)
-            Row.Children.Add(Del)
+            Dim DelBtn As New PCL.MyIconButton With {
+                .Width = 22,
+                .Height = 22,
+                .Logo = PCL.ModBase.Logo.IconButtonDelete,
+                .LogoScale = 0.72,
+                .Theme = PCL.MyIconButton.Themes.Red,
+                .Margin = New Thickness(2, 0, 0, 0),
+                .ToolTip = "删除会话"
+            }
+            AddHandler DelBtn.Click, Sub(sender, e) DeleteSession(Sid)
+            Actions.Children.Add(DelBtn)
         End If
-        Return Row
+        Grid.SetColumn(Actions, 2)
+        G.Children.Add(Actions)
+
+        Dim RowCard As New Border With {
+            .CornerRadius = New CornerRadius(5),
+            .Padding = New Thickness(4, 1, 2, 1),
+            .Margin = New Thickness(0, 0, 0, 3),
+            .Background = If(IsCur, AccentAlphaBrush(If(IsDarkTheme(), CByte(34), CByte(18))), Brushes.Transparent),
+            .BorderBrush = If(IsCur, AccentAlphaBrush(55), Brushes.Transparent),
+            .BorderThickness = New Thickness(1),
+            .Child = G
+        }
+        AddHandler RowCard.MouseEnter,
+            Sub(sender, e)
+                If Not IsCur Then RowCard.Background = SubtleSurfaceHoverBrush()
+            End Sub
+        AddHandler RowCard.MouseLeave,
+            Sub(sender, e)
+                If Not IsCur Then RowCard.Background = Brushes.Transparent
+            End Sub
+        Return RowCard
     End Function
 
-    ''' <summary>改名：把当前标题塞进输入框，下一次回车当成新标题。</summary>
-    Private Sub BeginRename()
+    ''' <summary>打开会话抽屉里的独立行内改名栏，不再占用主输入框草稿。</summary>
+    Private Sub BeginRename(Optional TargetSid As String = "")
         If Busy Then
             Host.Hint("正在回答，先点「停止」")
             Return
         End If
-        If InputBox Is Nothing Then Return
-        RenameMode = True
-        ' 输入框要被标题临时占用：先把草稿存起来，改完 / 取消再还回去
-        RenameDraft = If(InputBox.Text, "")
-        RenameCaret = InputBox.CaretIndex
-        SuppressDraft = True
-        Try
-            InputBox.Text = SessionTitle
-        Finally
-            SuppressDraft = False
-        End Try
-        InputBox.Focus()
-        Try
-            InputBox.CaretIndex = InputBox.Text.Length
-        Catch ex As Exception
-        End Try
-        Host.Hint("改名模式：输入新标题后回车（Esc 取消）")
+        Dim Sid As String = If(String.IsNullOrWhiteSpace(TargetSid), SessionId, TargetSid)
+        If Not SafeId(Sid) Then Return
+        Dim CurTitle As String = SessionTitle
+        For Each S In Sessions
+            If String.Equals(S.Id, Sid, StringComparison.OrdinalIgnoreCase) Then
+                CurTitle = S.Title
+                Exit For
+            End If
+        Next
+        If SessionPanel IsNot Nothing AndAlso SessionPanel.Visibility <> Visibility.Visible Then
+            ToggleDrawer("session")
+        End If
+        RenameTargetId = Sid
+        If RenameBar IsNot Nothing Then RenameBar.Visibility = Visibility.Visible
+        If RenameInput IsNot Nothing Then
+            RenameInput.Text = CurTitle
+            RenameInput.Focus()
+            Try
+                RenameInput.SelectAll()
+            Catch ex As Exception
+            End Try
+        End If
     End Sub
 
-    ''' <summary>把消息渲染成气泡，返回气泡内容面板（流式时反复重填）。</summary>
-    Private Function AddBubble(Role As String, Text As String) As StackPanel
+    Private Sub CommitInlineRename()
+        Dim Sid As String = If(String.IsNullOrWhiteSpace(RenameTargetId), SessionId, RenameTargetId)
+        Dim NewTitle As String = If(RenameInput IsNot Nothing, If(RenameInput.Text, "").Trim(), "")
+        CancelInlineRename()
+        If NewTitle.Length = 0 Then Return
+        RenameSession(Sid, NewTitle)
+        Host.Hint("会话已改名为「" & CleanTitle(NewTitle) & "」")
+    End Sub
+
+    Private Sub CancelInlineRename()
+        RenameTargetId = ""
+        If RenameBar IsNot Nothing Then RenameBar.Visibility = Visibility.Collapsed
+        If InputBox IsNot Nothing Then InputBox.Focus()
+    End Sub
+
+    ''' <summary>把消息渲染成 PCL2 卡片风气泡，返回正文内容面板与工具追踪面板。</summary>
+    Private Function AddBubble(Role As String, Text As String, Optional Msg As ChatMessage = Nothing, Optional IsLastAssistant As Boolean = False, Optional IsStreaming As Boolean = False, Optional ByRef ToolPanelOut As StackPanel = Nothing) As StackPanel
+        ToolPanelOut = Nothing
         If MsgPanel Is Nothing Then Return Nothing
         Dim IsUser As Boolean = (Role = "user")
-        Dim Brd As New Border With {
-            .CornerRadius = New CornerRadius(6),
-            .Padding = New Thickness(10, 7, 10, 7),
-            .Margin = New Thickness(0, 0, 0, 8),
-            .MaxWidth = 468,
-            .HorizontalAlignment = If(IsUser, HorizontalAlignment.Right, HorizontalAlignment.Left),
-            .Background = If(IsUser,
-                New SolidColorBrush(Color.FromArgb(30, 96, 140, 255)),
-                New SolidColorBrush(Color.FromArgb(22, 128, 128, 128)))
+
+        Dim Outer As New StackPanel()
+
+        ' 顶部元信息行：左侧角色标识，右侧悬浮操作按钮（复制 / 重试）
+        Dim MetaGrid As New Grid With {.Margin = New Thickness(0, 0, 0, 3)}
+        MetaGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        MetaGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        Dim RoleLb As New TextBlock With {
+            .Text = If(IsUser, "你", "AI 助手"),
+            .FontSize = 10,
+            .FontWeight = FontWeights.SemiBold,
+            .Opacity = 0.7,
+            .VerticalAlignment = VerticalAlignment.Center
         }
+        RoleLb.SetResourceReference(TextBlock.ForegroundProperty, If(IsUser, "ColorBrush3", "ColorBrushGray2"))
+        Grid.SetColumn(RoleLb, 0)
+        MetaGrid.Children.Add(RoleLb)
+
+        Dim ActionBar As New StackPanel With {
+            .Orientation = Orientation.Horizontal,
+            .Opacity = 0.0,
+            .VerticalAlignment = VerticalAlignment.Center
+        }
+        Dim CopyBtn As New TextBlock With {
+            .Text = "复制",
+            .FontSize = 10,
+            .Margin = New Thickness(6, 0, 0, 0),
+            .Cursor = System.Windows.Input.Cursors.Hand
+        }
+        CopyBtn.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        AddHandler CopyBtn.MouseLeftButtonUp,
+            Sub(sender, e)
+                Dim RawText As String = If(Msg IsNot Nothing, If(Msg.Content, ""), If(Text, ""))
+                CopyToClipboard(RawText, CopyBtn, "复制")
+            End Sub
+        ActionBar.Children.Add(CopyBtn)
+
+        If IsLastAssistant AndAlso Not Busy AndAlso Msg IsNot Nothing Then
+            Dim RetryBtn As New TextBlock With {
+                .Text = "重试",
+                .FontSize = 10,
+                .Margin = New Thickness(8, 0, 0, 0),
+                .Cursor = System.Windows.Input.Cursors.Hand
+            }
+            RetryBtn.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush3")
+            AddHandler RetryBtn.MouseLeftButtonUp, Sub(sender, e) RetryLastAssistant()
+            ActionBar.Children.Add(RetryBtn)
+        End If
+        Grid.SetColumn(ActionBar, 1)
+        MetaGrid.Children.Add(ActionBar)
+        Outer.Children.Add(MetaGrid)
+
+        ' 工具执行追踪区（仅助手气泡使用）
+        If Not IsUser Then
+            Dim Tp As New StackPanel With {.Margin = New Thickness(0, 0, 0, 4)}
+            RenderToolTrace(Tp, Msg)
+            Outer.Children.Add(Tp)
+            ToolPanelOut = Tp
+        End If
+
         Dim Sp As New StackPanel()
-        FillBubble(Sp, Text)
-        Brd.Child = Sp
+        FillBubble(Sp, Text, False, IsStreaming)
+        Outer.Children.Add(Sp)
+
+        Dim Brd As New Border With {
+            .CornerRadius = New CornerRadius(8),
+            .Padding = New Thickness(11, 7, 11, 8),
+            .Margin = If(IsUser, New Thickness(36, 0, 0, 9), New Thickness(0, 0, 14, 9)),
+            .HorizontalAlignment = If(IsUser, HorizontalAlignment.Right, HorizontalAlignment.Left),
+            .Background = If(IsUser, UserBubbleBg(), AssistantBubbleBg()),
+            .BorderBrush = If(IsUser, UserBubbleBorder(), SubtleBorderBrush()),
+            .BorderThickness = New Thickness(1),
+            .Child = Outer
+        }
+        AddHandler Brd.MouseEnter, Sub(sender, e) ActionBar.Opacity = 1.0
+        AddHandler Brd.MouseLeave, Sub(sender, e) ActionBar.Opacity = 0.0
         MsgPanel.Children.Add(Brd)
         Return Sp
     End Function
+
+    Private Sub CopyToClipboard(Content As String, Label As TextBlock, ResetText As String)
+        Try
+            Clipboard.SetText(If(Content, ""))
+            If Label IsNot Nothing Then
+                Label.Text = "已复制"
+                Dim T As New System.Windows.Threading.DispatcherTimer With {.Interval = TimeSpan.FromMilliseconds(1400)}
+                AddHandler T.Tick,
+                    Sub(s, e)
+                        T.Stop()
+                        Label.Text = ResetText
+                    End Sub
+                T.Start()
+            End If
+        Catch ex As Exception
+            If Host IsNot Nothing Then Host.Hint("复制失败：" & ex.Message)
+        End Try
+    End Sub
+
+    Private Sub RetryLastAssistant()
+        If Busy Then Return
+        If Messages.Count < 2 Then Return
+        Dim LastIdx As Integer = Messages.Count - 1
+        If Messages(LastIdx).Role <> "assistant" Then Return
+        Dim PrevUser As ChatMessage = Messages(LastIdx - 1)
+        If PrevUser.Role <> "user" OrElse String.IsNullOrWhiteSpace(PrevUser.Content) Then Return
+        Dim Prompt As String = PrevUser.Content
+        Messages.RemoveAt(LastIdx)
+        Messages.RemoveAt(LastIdx - 1)
+        RenderAll()
+        If InputBox IsNot Nothing Then InputBox.Text = Prompt
+        Send()
+    End Sub
+
+    ''' <summary>渲染工具执行追踪条（运行中展开当前步骤，完成后折叠为摘要胶囊）。</summary>
+    Private Sub RenderToolTrace(Tp As StackPanel, Msg As ChatMessage)
+        If Tp Is Nothing Then Return
+        Tp.Children.Clear()
+        If Msg Is Nothing OrElse Msg.Tools Is Nothing OrElse Msg.Tools.Count = 0 Then
+            Tp.Visibility = Visibility.Collapsed
+            Return
+        End If
+        Tp.Visibility = Visibility.Visible
+
+        Dim Steps = Msg.Tools
+        Dim RunningStep As ToolTraceStep = Nothing
+        Dim ErrCount As Integer = 0
+        Dim Names As New List(Of String)
+        For Each St In Steps
+            If St.IsRunning Then RunningStep = St
+            If St.IsError Then ErrCount += 1
+            If Names.Count < 3 AndAlso Not Names.Contains(St.DisplayName) Then Names.Add(St.DisplayName)
+        Next
+
+        Dim HeaderText As String
+        If RunningStep IsNot Nothing Then
+            HeaderText = "⚙ 正在执行：" & RunningStep.DisplayName & "…"
+        Else
+            Dim JoinNames As String = String.Join("、", Names.ToArray())
+            If Steps.Count > 3 Then JoinNames &= " 等"
+            Dim Icon As String = If(ErrCount > 0, "⚠", "✓")
+            HeaderText = $"{Icon} 已执行 {Steps.Count} 项操作（{JoinNames}）" & If(Msg.ToolsExpanded, " ▴", " ▾")
+        End If
+
+        Dim HeadTb As New TextBlock With {
+            .Text = HeaderText,
+            .FontSize = 11,
+            .TextTrimming = TextTrimming.CharacterEllipsis
+        }
+        If RunningStep IsNot Nothing Then
+            HeadTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush3")
+        ElseIf ErrCount > 0 Then
+            HeadTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushRedLight")
+        Else
+            HeadTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        End If
+
+        Dim Pill As New Border With {
+            .CornerRadius = New CornerRadius(5),
+            .Padding = New Thickness(8, 3, 8, 3),
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = If(RunningStep IsNot Nothing, AccentAlphaBrush(90), SubtleBorderBrush()),
+            .BorderThickness = New Thickness(1),
+            .Cursor = System.Windows.Input.Cursors.Hand,
+            .Child = HeadTb
+        }
+        AddHandler Pill.MouseLeftButtonUp,
+            Sub(sender, e)
+                Msg.ToolsExpanded = Not Msg.ToolsExpanded
+                RenderToolTrace(Tp, Msg)
+            End Sub
+        Tp.Children.Add(Pill)
+
+        If Msg.ToolsExpanded OrElse RunningStep IsNot Nothing Then
+            Dim ListSp As New StackPanel With {.Margin = New Thickness(6, 4, 0, 2)}
+            For Each St In Steps
+                Dim StIcon As String = If(St.IsRunning, "⋯", If(St.IsError, "✗", "✓"))
+                Dim TimeTxt As String = If(St.IsRunning, "执行中", St.ElapsedMs & "ms")
+                Dim LineTb As New TextBlock With {
+                    .FontSize = 10.5,
+                    .TextWrapping = TextWrapping.Wrap,
+                    .Margin = New Thickness(0, 1, 0, 2)
+                }
+                LineTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+                Dim HeadRun As New Run($"{StIcon} {St.DisplayName}（{TimeTxt}）") With {.FontWeight = FontWeights.SemiBold}
+                If St.IsError Then
+                    HeadRun.SetResourceReference(Run.ForegroundProperty, "ColorBrushRedLight")
+                ElseIf St.IsRunning Then
+                    HeadRun.SetResourceReference(Run.ForegroundProperty, "ColorBrush3")
+                End If
+                LineTb.Inlines.Add(HeadRun)
+                If Not String.IsNullOrWhiteSpace(St.ArgsSummary) Then
+                    LineTb.Inlines.Add(New Run(" · " & St.ArgsSummary))
+                End If
+                ListSp.Children.Add(LineTb)
+            Next
+            Tp.Children.Add(ListSp)
+        End If
+    End Sub
 
     ''' <summary>只出现在界面、不写进历史的提示气泡（实例列表、指令回显等）。</summary>
     Private Function AddTransient(Text As String) As StackPanel
         If MsgPanel Is Nothing Then Return Nothing
         Dim Brd As New Border With {
-            .CornerRadius = New CornerRadius(6),
+            .CornerRadius = New CornerRadius(7),
             .Padding = New Thickness(10, 7, 10, 7),
-            .Margin = New Thickness(0, 0, 0, 8),
-            .MaxWidth = 468,
+            .Margin = New Thickness(0, 0, 12, 8),
             .HorizontalAlignment = HorizontalAlignment.Left,
-            .Background = New SolidColorBrush(Color.FromArgb(18, 128, 128, 128))
+            .Background = SubtleSurfaceBrush(),
+            .BorderBrush = SubtleBorderBrush(),
+            .BorderThickness = New Thickness(1)
         }
         Dim Sp As New StackPanel()
-        FillBubble(Sp, Text, True)
+        FillBubble(Sp, Text, True, False)
         Brd.Child = Sp
         MsgPanel.Children.Add(Brd)
         Return Sp
     End Function
 
-    ''' <summary>按 ``` 围栏切分文本：普通段落用正文字体，代码段落用等宽块。</summary>
-    Private Sub FillBubble(Sp As StackPanel, Text As String, Optional Faded As Boolean = False)
+    ''' <summary>按 ``` 围栏切分文本；流式期间使用增量单块更新避免每 90ms 重建控件。</summary>
+    Private Sub FillBubble(Sp As StackPanel, Text As String, Optional Faded As Boolean = False, Optional IsStreaming As Boolean = False)
         If Sp Is Nothing Then Return
-        Sp.Children.Clear()
         Dim T As String = If(Text, "")
+
+        ' 流式快速路径：无代码块围栏时直接就地改写单个 TextBlock，零闪烁
+        If IsStreaming AndAlso T.IndexOf(Fence, StringComparison.Ordinal) < 0 Then
+            If Sp.Children.Count = 1 AndAlso TypeOf Sp.Children(0) Is TextBlock Then
+                Dim Existing As TextBlock = DirectCast(Sp.Children(0), TextBlock)
+                Existing.Text = If(T.Length = 0, "正在思考…", T)
+                Existing.Opacity = If(T.Length = 0, 0.55, 1.0)
+                Return
+            End If
+            Sp.Children.Clear()
+            Dim StreamTb As New TextBlock With {
+                .Text = If(T.Length = 0, "正在思考…", T),
+                .TextWrapping = TextWrapping.Wrap,
+                .FontSize = 13,
+                .LineHeight = 19.5,
+                .Opacity = If(T.Length = 0, 0.55, 1.0)
+            }
+            StreamTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
+            Sp.Children.Add(StreamTb)
+            Return
+        End If
+
+        Sp.Children.Clear()
         Dim I As Integer = 0
         Do While True
             Dim A As Integer = T.IndexOf(Fence, I, StringComparison.Ordinal)
             If A < 0 Then
-                If I < T.Length Then AddPlain(Sp, T.Substring(I), Faded)
+                If I < T.Length Then AddMarkdownBlocks(Sp, T.Substring(I), Faded, IsStreaming)
                 Exit Do
             End If
-            If A > I Then AddPlain(Sp, T.Substring(I, A - I), Faded)
+            If A > I Then AddMarkdownBlocks(Sp, T.Substring(I, A - I), Faded, IsStreaming)
             Dim B As Integer = T.IndexOf(Fence, A + Fence.Length, StringComparison.Ordinal)
             If B < 0 Then
-                ' 还没收口（流式输出中）：整段当代码，后面继续追加
                 AddCode(Sp, T.Substring(A + Fence.Length))
                 Exit Do
             End If
             AddCode(Sp, T.Substring(A + Fence.Length, B - (A + Fence.Length)))
             I = B + Fence.Length
         Loop
-        If Sp.Children.Count = 0 Then AddPlain(Sp, "", Faded)
+        If Sp.Children.Count = 0 Then AddPlain(Sp, If(IsStreaming, "正在思考…", ""), Faded OrElse IsStreaming)
     End Sub
 
     Private Sub AddPlain(Sp As StackPanel, Text As String, Faded As Boolean)
-        Dim Clean As String = If(Text, "").TrimStart(Convert.ToChar(10))
-        If Clean.Length = 0 Then Return
+        Dim Clean As String = If(Text, "").TrimStart(Convert.ToChar(10)).TrimEnd(Convert.ToChar(10))
+        If Clean.Length = 0 AndAlso Sp.Children.Count > 0 Then Return
         Dim Tb As New TextBlock With {
-            .Text = Clean.TrimEnd(Convert.ToChar(10)),
+            .Text = Clean,
+            .TextWrapping = TextWrapping.Wrap,
+            .FontSize = 13,
+            .LineHeight = 19.5
+        }
+        Tb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
+        If Faded Then Tb.Opacity = 0.78
+        Sp.Children.Add(Tb)
+    End Sub
+
+    ''' <summary>轻量级 Markdown 块级渲染：标题 / 列表 / 引用 / 分隔线 / 行内格式。</summary>
+    Private Sub AddMarkdownBlocks(Sp As StackPanel, Text As String, Faded As Boolean, IsStreaming As Boolean)
+        If IsStreaming Then
+            AddPlain(Sp, Text, Faded)
+            Return
+        End If
+        Dim Normalized As String = If(Text, "").Replace(vbCrLf, vbLf).Replace(vbCr, vbLf)
+        Dim Lines As String() = Normalized.Split(Convert.ToChar(10))
+        Dim Para As New List(Of String)
+
+        Dim FlushPara As Action =
+            Sub()
+                If Para.Count = 0 Then Return
+                Dim Joined As String = String.Join(Environment.NewLine, Para.ToArray()).Trim(Convert.ToChar(10))
+                Para.Clear()
+                If Joined.Length = 0 Then Return
+                Dim Tb As New TextBlock With {
+                    .TextWrapping = TextWrapping.Wrap,
+                    .FontSize = 13,
+                    .LineHeight = 19.5,
+                    .Margin = New Thickness(0, 0, 0, 4)
+                }
+                Tb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
+                If Faded Then Tb.Opacity = 0.78
+                AddInlineMarkdown(Tb.Inlines, Joined)
+                Sp.Children.Add(Tb)
+            End Sub
+
+        For Each RawLine As String In Lines
+            Dim Trimmed As String = RawLine.Trim()
+            If Trimmed.Length = 0 Then
+                FlushPara()
+                Continue For
+            End If
+
+            ' 分隔线 --- / ***
+            If Trimmed = "---" OrElse Trimmed = "***" OrElse Trimmed = "___" Then
+                FlushPara()
+                Sp.Children.Add(New Border With {
+                    .Height = 1,
+                    .Margin = New Thickness(0, 6, 0, 6),
+                    .Background = SubtleBorderBrush()
+                })
+                Continue For
+            End If
+
+            ' 标题 # / ## / ###
+            If Trimmed.StartsWith("### ", StringComparison.Ordinal) OrElse Trimmed.StartsWith("## ", StringComparison.Ordinal) OrElse Trimmed.StartsWith("# ", StringComparison.Ordinal) Then
+                FlushPara()
+                Dim Level As Integer = If(Trimmed.StartsWith("### ", StringComparison.Ordinal), 3, If(Trimmed.StartsWith("## ", StringComparison.Ordinal), 2, 1))
+                Dim HText As String = Trimmed.Substring(Level + 1).Trim()
+                Dim HTb As New TextBlock With {
+                    .TextWrapping = TextWrapping.Wrap,
+                    .FontWeight = FontWeights.SemiBold,
+                    .FontSize = If(Level = 1, 15, If(Level = 2, 14, 13)),
+                    .Margin = New Thickness(0, 6, 0, 3)
+                }
+                HTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
+                If Faded Then HTb.Opacity = 0.85
+                AddInlineMarkdown(HTb.Inlines, HText)
+                Sp.Children.Add(HTb)
+                Continue For
+            End If
+
+            ' 引用 >
+            If Trimmed.StartsWith("> ", StringComparison.Ordinal) OrElse Trimmed = ">" Then
+                FlushPara()
+                Dim QText As String = If(Trimmed.Length > 2, Trimmed.Substring(2), "")
+                Dim QTb As New TextBlock With {
+                    .TextWrapping = TextWrapping.Wrap,
+                    .FontSize = 12.5,
+                    .LineHeight = 18.5,
+                    .Opacity = 0.86
+                }
+                QTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
+                AddInlineMarkdown(QTb.Inlines, QText)
+                Sp.Children.Add(New Border With {
+                    .BorderBrush = AccentAlphaBrush(190),
+                    .BorderThickness = New Thickness(3, 0, 0, 0),
+                    .Padding = New Thickness(8, 2, 4, 2),
+                    .Margin = New Thickness(0, 2, 0, 4),
+                    .Background = SubtleSurfaceBrush(),
+                    .CornerRadius = New CornerRadius(0, 4, 4, 0),
+                    .Child = QTb
+                })
+                Continue For
+            End If
+
+            ' 无序列表 - / * / •
+            If Trimmed.StartsWith("- ", StringComparison.Ordinal) OrElse Trimmed.StartsWith("* ", StringComparison.Ordinal) OrElse Trimmed.StartsWith("• ", StringComparison.Ordinal) Then
+                FlushPara()
+                Dim ItemText As String = Trimmed.Substring(2).Trim()
+                AddListItem(Sp, "•", ItemText, Faded)
+                Continue For
+            End If
+
+            ' 有序列表 1. / 2.
+            Dim OrdMatch As Match = Regex.Match(Trimmed, "^(\d{1,3})\.\s+(.+)$")
+            If OrdMatch.Success Then
+                FlushPara()
+                AddListItem(Sp, OrdMatch.Groups(1).Value & ".", OrdMatch.Groups(2).Value, Faded)
+                Continue For
+            End If
+
+            Para.Add(RawLine)
+        Next
+        FlushPara()
+    End Sub
+
+    Private Sub AddListItem(Sp As StackPanel, Marker As String, Content As String, Faded As Boolean)
+        Dim Row As New Grid With {.Margin = New Thickness(2, 1, 0, 2)}
+        Row.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(18)})
+        Row.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        Dim Mk As New TextBlock With {
+            .Text = Marker,
+            .FontSize = 12.5,
+            .FontWeight = FontWeights.SemiBold,
+            .Opacity = 0.78
+        }
+        Mk.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush3")
+        Grid.SetColumn(Mk, 0)
+        Row.Children.Add(Mk)
+
+        Dim Tb As New TextBlock With {
             .TextWrapping = TextWrapping.Wrap,
             .FontSize = 13,
             .LineHeight = 19
         }
         Tb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
-        If Faded Then Tb.Opacity = 0.75
-        Sp.Children.Add(Tb)
+        If Faded Then Tb.Opacity = 0.78
+        AddInlineMarkdown(Tb.Inlines, Content)
+        Grid.SetColumn(Tb, 1)
+        Row.Children.Add(Tb)
+        Sp.Children.Add(Row)
     End Sub
 
-    ''' <summary>代码块：深色底 + 等宽字体，首行若是语言标记就当标签显示。</summary>
+    ''' <summary>解析行内 Markdown：粗体、斜体、行内代码、[文字](url) 与裸 http(s) 链接。</summary>
+    Private Shared ReadOnly InlineMdRx As New Regex(
+        "(\[([^\]]+)\]\((https?://[^\s\)]+)\))|(`([^`]+)`)|(\*\*([^*]+)\*\*)|(\*([^*\n]+)\*)|(https?://[^\s<>""]+)",
+        RegexOptions.Compiled)
+
+    Private Sub AddInlineMarkdown(Inlines As InlineCollection, Text As String)
+        Dim T As String = If(Text, "")
+        Dim Pos As Integer = 0
+        For Each M As Match In InlineMdRx.Matches(T)
+            If M.Index > Pos Then
+                Inlines.Add(New Run(T.Substring(Pos, M.Index - Pos)))
+            End If
+            If M.Groups(1).Success Then
+                ' [文字](url)
+                Inlines.Add(MakeHyperlink(M.Groups(2).Value, M.Groups(3).Value))
+            ElseIf M.Groups(4).Success Then
+                ' `code`
+                Dim CodeRun As New Run(" " & M.Groups(5).Value & " ") With {
+                    .FontFamily = New FontFamily("Consolas, Cascadia Mono, Microsoft YaHei UI"),
+                    .FontSize = 12,
+                    .Background = CodeBg()
+                }
+                CodeRun.SetResourceReference(Run.ForegroundProperty, "ColorBrush1")
+                Inlines.Add(CodeRun)
+            ElseIf M.Groups(6).Success Then
+                ' **bold**
+                Dim BRun As New Run(M.Groups(7).Value) With {.FontWeight = FontWeights.SemiBold}
+                Inlines.Add(BRun)
+            ElseIf M.Groups(8).Success Then
+                ' *italic*
+                Dim IRun As New Run(M.Groups(9).Value) With {.FontStyle = FontStyles.Italic}
+                Inlines.Add(IRun)
+            ElseIf M.Groups(10).Success Then
+                ' bare url
+                Dim Url As String = M.Groups(10).Value.TrimEnd("."c, ","c, "。"c, "，"c, ";"c, ")"c, "）"c)
+                Inlines.Add(MakeHyperlink(Url, Url))
+                Dim TailLen As Integer = M.Groups(10).Value.Length - Url.Length
+                If TailLen > 0 Then Inlines.Add(New Run(M.Groups(10).Value.Substring(Url.Length)))
+            End If
+            Pos = M.Index + M.Length
+        Next
+        If Pos < T.Length Then Inlines.Add(New Run(T.Substring(Pos)))
+    End Sub
+
+    Private Function MakeHyperlink(Label As String, Url As String) As Hyperlink
+        Dim Hl As New Hyperlink(New Run(Label)) With {.TextDecorations = TextDecorations.Underline}
+        Hl.SetResourceReference(Hyperlink.ForegroundProperty, "ColorBrush3")
+        Dim SafeUrl As String = If(Url, "").Trim()
+        AddHandler Hl.Click,
+            Sub(sender, e)
+                Try
+                    If Host IsNot Nothing AndAlso (SafeUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) OrElse SafeUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) Then
+                        Host.OpenUrl(SafeUrl)
+                    End If
+                Catch ex As Exception
+                End Try
+            End Sub
+        Hl.ToolTip = SafeUrl
+        Return Hl
+    End Function
+
+    ''' <summary>代码块卡片：语言顶栏 + 一键复制 + 可划选只读文本框（不抢外层滚轮）。</summary>
     Private Sub AddCode(Sp As StackPanel, Body As String)
         Dim Raw As String = If(Body, "").TrimStart(Convert.ToChar(10))
         Dim Lang As String = ""
@@ -2004,58 +3329,89 @@ Public Class AiPlusPlugin
             If Lang.Length > 0 Then Code = Raw.Substring(FirstNl + 1)
         End If
         Code = Code.TrimEnd(Convert.ToChar(10))
-        ' 只有语言标记、没有正文的残片（旧版历史被撕碎后留下的）直接不画。
         If Code.Trim().Length = 0 AndAlso Lang.Length > 0 Then Return
 
-        Dim Box As New StackPanel()
-        If Lang.Length > 0 Then
-            Dim Tag As New TextBlock With {
-                .Text = Lang,
-                .FontSize = 10,
-                .Margin = New Thickness(0, 0, 0, 3),
-                .Opacity = 0.6
-            }
-            Tag.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
-            Box.Children.Add(Tag)
-        End If
-        Dim Tb As New TextBlock With {
+        Dim CardSp As New StackPanel()
+
+        ' 顶栏：语言标签 + 复制按钮
+        Dim HeaderGrid As New Grid()
+        HeaderGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        HeaderGrid.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+
+        Dim LangTb As New TextBlock With {
+            .Text = If(Lang.Length > 0, Lang, "code"),
+            .FontSize = 10,
+            .FontWeight = FontWeights.SemiBold,
+            .Opacity = 0.72,
+            .VerticalAlignment = VerticalAlignment.Center
+        }
+        LangTb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        Grid.SetColumn(LangTb, 0)
+        HeaderGrid.Children.Add(LangTb)
+
+        Dim CopyCodeLb As New TextBlock With {
+            .Text = "复制",
+            .FontSize = 10,
+            .Cursor = System.Windows.Input.Cursors.Hand,
+            .VerticalAlignment = VerticalAlignment.Center
+        }
+        CopyCodeLb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush3")
+        Dim CodePayload As String = Code
+        AddHandler CopyCodeLb.MouseLeftButtonUp, Sub(sender, e) CopyToClipboard(CodePayload, CopyCodeLb, "复制")
+        Grid.SetColumn(CopyCodeLb, 1)
+        HeaderGrid.Children.Add(CopyCodeLb)
+
+        CardSp.Children.Add(New Border With {
+            .Background = CodeHeaderBg(),
+            .CornerRadius = New CornerRadius(5, 5, 0, 0),
+            .Padding = New Thickness(9, 4, 9, 4),
+            .BorderBrush = CodeBorderBrush(),
+            .BorderThickness = New Thickness(0, 0, 0, 1),
+            .Child = HeaderGrid
+        })
+
+        ' 只读无边框 TextBox：支持直接划选复制，且不启用内部 ScrollViewer 避免抢滚轮
+        Dim CodeBox As New TextBox With {
             .Text = Code,
+            .IsReadOnly = True,
             .TextWrapping = TextWrapping.Wrap,
+            .Background = Brushes.Transparent,
+            .BorderThickness = New Thickness(0),
+            .Padding = New Thickness(9, 7, 9, 7),
             .FontFamily = New FontFamily("Consolas, Cascadia Mono, Microsoft YaHei UI"),
             .FontSize = 12,
-            .LineHeight = 17
+            .Cursor = System.Windows.Input.Cursors.IBeam
         }
-        Tb.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush1")
-        Box.Children.Add(Tb)
+        CodeBox.SetResourceReference(TextBox.ForegroundProperty, "ColorBrush1")
+        CardSp.Children.Add(CodeBox)
 
-        Dim Brd As New Border With {
-            .CornerRadius = New CornerRadius(4),
-            .Padding = New Thickness(9, 7, 9, 7),
-            .Margin = New Thickness(0, 3, 0, 3),
-            .Background = New SolidColorBrush(Color.FromArgb(56, 0, 0, 0)),
-            .BorderBrush = New SolidColorBrush(Color.FromArgb(22, 255, 255, 255)),
+        Sp.Children.Add(New Border With {
+            .CornerRadius = New CornerRadius(6),
+            .Margin = New Thickness(0, 4, 0, 5),
+            .Background = CodeBg(),
+            .BorderBrush = CodeBorderBrush(),
             .BorderThickness = New Thickness(1),
-            .Child = Box
-        }
-        Sp.Children.Add(Brd)
+            .Child = CardSp
+        })
     End Sub
 
-    Private Sub ScrollToEnd()
+    Private Sub ScrollToEnd(Optional Force As Boolean = False)
         If Scroller Is Nothing Then Return
+        If Not Force AndAlso Not AutoFollow Then Return
         Try
             If MsgPanel IsNot Nothing Then MsgPanel.UpdateLayout()
             Scroller.UpdateLayout()
             Scroller.ScrollToVerticalOffset(Scroller.ScrollableHeight)
-            ' 首屏渲染时布局还没算完，ScrollableHeight 会偏小；再补一帧。
             Scroller.Dispatcher.BeginInvoke(
                 New Action(Sub()
-                              Try
-                                  If MsgPanel IsNot Nothing Then MsgPanel.UpdateLayout()
-                                  Scroller.UpdateLayout()
-                                  Scroller.ScrollToVerticalOffset(Scroller.ScrollableHeight)
-                              Catch ex2 As Exception
-                              End Try
-                          End Sub),
+                               Try
+                                   If Not Force AndAlso Not AutoFollow Then Return
+                                   If MsgPanel IsNot Nothing Then MsgPanel.UpdateLayout()
+                                   Scroller.UpdateLayout()
+                                   Scroller.ScrollToVerticalOffset(Scroller.ScrollableHeight)
+                               Catch ex2 As Exception
+                               End Try
+                           End Sub),
                 System.Windows.Threading.DispatcherPriority.ContextIdle)
         Catch ex As Exception
         End Try
@@ -2070,23 +3426,6 @@ Public Class AiPlusPlugin
         If InputBox Is Nothing Then Return
 
         Dim Text As String = If(InputBox.Text, "").Trim()
-
-        ' 改名模式：这一句是标题，不是提问
-        If RenameMode Then
-            RenameMode = False
-            ' 输入框里现在是标题，草稿还压着，处理完再还原
-            If Text.Length = 0 Then
-                RestoreRenameDraft()
-                Host.Hint("标题为空，已取消改名")
-                Return
-            End If
-            RenameSession(SessionId, Text)
-            RestoreRenameDraft()
-            Host.Hint("会话已改名为「" & SessionTitle & "」")
-            UpdateStatus()
-            Return
-        End If
-
         If Text.Length = 0 Then Return
 
         ' 斜杠指令走本地，不发请求
@@ -2098,7 +3437,7 @@ Public Class AiPlusPlugin
 
         If ApiKey.Length = 0 AndAlso Not IsLocalEndpoint() Then
             UpdateStatus()
-            If ConfPanel IsNot Nothing Then ConfPanel.Visibility = Visibility.Visible
+            If ConfPanel IsNot Nothing AndAlso ConfPanel.Visibility <> Visibility.Visible Then ToggleDrawer("config")
             Host.Hint("先在「配置」里填 API Key，或用本地 Ollama")
             Return
         End If
@@ -2106,16 +3445,21 @@ Public Class AiPlusPlugin
         InputBox.Text = ""
 
         Dim WasEmpty As Boolean = (Messages.Count = 0)
-        Messages.Add(New ChatMessage With {.Role = "user", .Content = Text})
+        Dim UserMsg As New ChatMessage With {.Role = "user", .Content = Text}
+        Messages.Add(UserMsg)
         MaybeAutoTitle(Text)
         If WasEmpty AndAlso MsgPanel IsNot Nothing Then MsgPanel.Children.Clear()
-        AddBubble("user", Text)
+        AddBubble("user", Text, UserMsg)
 
-        Dim Target As New ChatMessage With {.Role = "assistant", .Content = ""}
+        Dim Target As New ChatMessage With {.Role = "assistant", .Content = "", .Tools = New List(Of ToolTraceStep)}
         Messages.Add(Target)
         CurTarget = Target
-        CurBubble = AddBubble("assistant", "")
-        ScrollToEnd()
+        Dim ToolHost As StackPanel = Nothing
+        CurBubble = AddBubble("assistant", "", Target, False, True, ToolHost)
+        CurToolPanel = ToolHost
+        AutoFollow = True
+        If JumpBottomBtn IsNot Nothing Then JumpBottomBtn.Visibility = Visibility.Collapsed
+        ScrollToEnd(True)
 
         Dim Extra As New List(Of String)
         Dim ForceTool As Boolean = LooksLikeAction(Text)
@@ -2125,6 +3469,10 @@ Public Class AiPlusPlugin
         SetBusyUi(True)
         UpdateStatus()
 
+        Try
+            If Cts IsNot Nothing Then Cts.Dispose()
+        Catch ex As Exception
+        End Try
         Cts = New CancellationTokenSource()
         Dim Tok As CancellationToken = Cts.Token
 
@@ -2185,17 +3533,42 @@ Public Class AiPlusPlugin
 
                              Extra.Add(ToolCallsMessageJson())
                              For Each Tc In ToolCalls
+                                 Dim ArgsStr As String = Tc.Args.ToString()
+                                 Dim Trace As New ToolTraceStep With {
+                                     .Name = Tc.Name,
+                                     .DisplayName = ToolDisplayName(Tc.Name),
+                                     .ArgsSummary = Shorten(ArgsStr.Replace(vbCrLf, " ").Replace(vbLf, " "), 70),
+                                     .IsRunning = True
+                                 }
+                                 Target.Tools.Add(Trace)
+                                 If Host IsNot Nothing Then
+                                     Host.RunInUi(Sub()
+                                                      If Object.ReferenceEquals(Target, CurTarget) Then RenderToolTrace(CurToolPanel, Target)
+                                                      ScrollToEnd(False)
+                                                  End Sub)
+                                 End If
+                                 Dim Sw As Stopwatch = Stopwatch.StartNew()
                                  Dim R As String
                                  If String.Equals(Tc.Name, "$web_search", StringComparison.OrdinalIgnoreCase) Then
                                      ' Kimi 的 builtin_function：客户端只把参数原样回传，检索由 Moonshot 服务端完成。
                                      ' 这里千万不能当成普通工具去执行——本地没有、也不该有搜索实现。
-                                     R = Tc.Args.ToString()
+                                     R = ArgsStr
                                      ToolsUsed += 1
                                      If Host IsNot Nothing Then Host.LogInfo("AI 服务端联网 → " & Shorten(R, 120))
                                  Else
-                                     R = ExecTool(Tc.Name, Tc.Args.ToString())
+                                     R = ExecTool(Tc.Name, ArgsStr)
                                      ToolsUsed += 1
                                      If Host IsNot Nothing Then Host.LogInfo("AI 工具 " & Tc.Name & " → " & Shorten(R, 140))
+                                 End If
+                                 Sw.Stop()
+                                 Trace.IsRunning = False
+                                 Trace.ElapsedMs = Sw.ElapsedMilliseconds
+                                 Trace.IsError = LooksLikeToolError(R)
+                                 Trace.ResultSummary = Shorten(R, 120)
+                                 If Host IsNot Nothing Then
+                                     Host.RunInUi(Sub()
+                                                      If Object.ReferenceEquals(Target, CurTarget) Then RenderToolTrace(CurToolPanel, Target)
+                                                  End Sub)
                                  End If
                                  Extra.Add(ToolResultMessageJson(Tc.Id, R))
                              Next
@@ -2220,9 +3593,10 @@ Public Class AiPlusPlugin
                              Host.RunInUi(
                                  Sub()
                                      SetBusyUi(False)
+                                     RenderAll()
                                      RenderSessions()
                                      UpdateStatus()
-                                     ScrollToEnd()
+                                     ScrollToEnd(False)
                                  End Sub)
                          End If
                      End Try
@@ -2231,55 +3605,66 @@ Public Class AiPlusPlugin
 
     Private Sub SetBusyUi(Active As Boolean)
         If SendBtn IsNot Nothing Then SendBtn.IsEnabled = Not Active
-        If StopBtn IsNot Nothing Then StopBtn.IsEnabled = Active
+        If StopBtn IsNot Nothing Then
+            StopBtn.IsEnabled = Active
+            StopBtn.Visibility = If(Active, Visibility.Visible, Visibility.Collapsed)
+        End If
     End Sub
 
     Private Async Function StreamChatAsync(Body As String, Target As ChatMessage, Tok As CancellationToken) As Task
-        Dim Req As New HttpRequestMessage(HttpMethod.Post, ApiEndpoint())
-        Req.Content = New StringContent(Body, Encoding.UTF8, "application/json")
-        If ApiKey.Length > 0 Then
-            Req.Headers.TryAddWithoutValidation("Authorization", "Bearer " & ApiKey)
+        Dim Cli As HttpClient = Client
+        If Cli Is Nothing Then
+            RebuildClient()
+            Cli = Client
         End If
-        Req.Headers.TryAddWithoutValidation("Accept", "text/event-stream")
-
-        Dim Resp As HttpResponseMessage
-        Try
-            Resp = Await Client.SendAsync(Req, HttpCompletionOption.ResponseHeadersRead, Tok).ConfigureAwait(False)
-        Catch ex As OperationCanceledException
-            Throw
-        Catch ex As Exception
-            Throw New Exception(Redact(ConnectErrorText(ex)))
-        End Try
-        If Not Resp.IsSuccessStatusCode Then
-            Dim ErrBody As String = ""
-            Try
-                ErrBody = Await Resp.Content.ReadAsStringAsync().ConfigureAwait(False)
-            Catch ex As Exception
-            End Try
-            Dim Tip As String = ""
-            If CInt(Resp.StatusCode) = 404 Then
-                Tip = "（404：多半是模型名不存在。用 ollama list 看已装模型，或在「配置」里改成已装的那个。）"
-            ElseIf CInt(Resp.StatusCode) = 401 OrElse CInt(Resp.StatusCode) = 403 Then
-                Tip = "（鉴权失败：检查 API Key 是否填对。）"
+        Using Req As New HttpRequestMessage(HttpMethod.Post, ApiEndpoint())
+            Req.Content = New StringContent(Body, Encoding.UTF8, "application/json")
+            If ApiKey.Length > 0 Then
+                Req.Headers.TryAddWithoutValidation("Authorization", "Bearer " & ApiKey)
             End If
-            Throw New Exception($"HTTP {CInt(Resp.StatusCode)}：{Shorten(ErrBody, 240)}{Tip}")
-        End If
+            Req.Headers.TryAddWithoutValidation("Accept", "text/event-stream")
 
-        Using St As Stream = Await Resp.Content.ReadAsStreamAsync().ConfigureAwait(False)
-            Using Rd As New StreamReader(St, Encoding.UTF8)
-                Do
-                    Tok.ThrowIfCancellationRequested()
-                    Dim Line As String = Await Rd.ReadLineAsync().ConfigureAwait(False)
-                    If Line Is Nothing Then Exit Do
-                    If Not Line.StartsWith("data:", StringComparison.Ordinal) Then Continue Do
-                    Dim Data As String = Line.Substring(5).Trim()
-                    If Data.Length = 0 Then Continue Do
-                    If Data = "[DONE]" Then Exit Do
-                    ReadUsage(Data)
-                    ReadToolDeltas(Data)
-                    Dim Piece As String = ExtractContent(Data)
-                    If Piece IsNot Nothing AndAlso Piece.Length > 0 Then AppendPiece(Target, Piece)
-                Loop
+            Dim Resp As HttpResponseMessage
+            Try
+                Resp = Await Cli.SendAsync(Req, HttpCompletionOption.ResponseHeadersRead, Tok).ConfigureAwait(False)
+            Catch ex As OperationCanceledException
+                Throw
+            Catch ex As Exception
+                Throw New Exception(Redact(ConnectErrorText(ex)))
+            End Try
+            Using Resp
+                If Not Resp.IsSuccessStatusCode Then
+                    Dim ErrBody As String = ""
+                    Try
+                        ErrBody = Await Resp.Content.ReadAsStringAsync().ConfigureAwait(False)
+                    Catch ex As Exception
+                    End Try
+                    Dim Tip As String = ""
+                    If CInt(Resp.StatusCode) = 404 Then
+                        Tip = "（404：多半是模型名不存在。用 ollama list 看已装模型，或在「配置」里改成已装的那个。）"
+                    ElseIf CInt(Resp.StatusCode) = 401 OrElse CInt(Resp.StatusCode) = 403 Then
+                        Tip = "（鉴权失败：检查 API Key 是否填对。）"
+                    End If
+                    Throw New Exception($"HTTP {CInt(Resp.StatusCode)}：{Shorten(ErrBody, 240)}{Tip}")
+                End If
+
+                Using St As Stream = Await Resp.Content.ReadAsStreamAsync().ConfigureAwait(False)
+                    Using Rd As New StreamReader(St, Encoding.UTF8)
+                        Do
+                            Tok.ThrowIfCancellationRequested()
+                            Dim Line As String = Await Rd.ReadLineAsync().ConfigureAwait(False)
+                            If Line Is Nothing Then Exit Do
+                            If Not Line.StartsWith("data:", StringComparison.Ordinal) Then Continue Do
+                            Dim Data As String = Line.Substring(5).Trim()
+                            If Data.Length = 0 Then Continue Do
+                            If Data = "[DONE]" Then Exit Do
+                            ReadUsage(Data)
+                            ReadToolDeltas(Data)
+                            Dim Piece As String = ExtractContent(Data)
+                            If Piece IsNot Nothing AndAlso Piece.Length > 0 Then AppendPiece(Target, Piece)
+                        Loop
+                    End Using
+                End Using
             End Using
         End Using
         FlushUi()
@@ -2339,8 +3724,8 @@ Public Class AiPlusPlugin
         If Host Is Nothing Then Return
         Host.RunInUi(
             Sub()
-                If CurBubble IsNot Nothing Then FillBubble(CurBubble, Full)
-                ScrollToEnd()
+                If CurBubble IsNot Nothing Then FillBubble(CurBubble, Full, False, True)
+                ScrollToEnd(False)
             End Sub)
     End Sub
 
@@ -3036,15 +4421,24 @@ Public Class AiPlusPlugin
         Return R
     End Function
 
-    ''' <summary>工具返回文本里出现这些词就认为是失败（用于上面的重复调用拦截，不追求精确）。</summary>
+    ''' <summary>工具返回文本首行里出现这些词就认为是失败（避免日志/网页正文里的字眼误判）。</summary>
     Private Shared ReadOnly ErrorMarks As String() = {
-        "失败", "错误", "拒绝", "不可用", "缺少", "没有搜到", "超时", "未找到", "无法", "不存在", "已达上限"
+        "失败", "错误", "拒绝", "不可用", "缺少", "没有搜到", "没搜到", "没找到", "找不到", "没能连上", "超时", "未找到", "无法", "不存在", "已达上限"
     }
 
     Private Function LooksLikeToolError(R As String) As Boolean
         If String.IsNullOrEmpty(R) Then Return False
+        Dim Head As String = ""
+        For Each RawLine As String In R.Replace(vbCrLf, vbLf).Split(CChar(vbLf))
+            Dim L As String = RawLine.Trim()
+            If L.Length > 0 Then
+                Head = If(L.Length > 180, L.Substring(0, 180), L)
+                Exit For
+            End If
+        Next
+        If Head.Length = 0 Then Return False
         For Each K In ErrorMarks
-            If R.IndexOf(K, StringComparison.Ordinal) >= 0 Then Return True
+            If Head.IndexOf(K, StringComparison.Ordinal) >= 0 Then Return True
         Next
         Return False
     End Function
@@ -3624,26 +5018,33 @@ Public Class AiPlusPlugin
                              JsonStr("need_content") & ":false}"
         Dim Resp As String = ""
         Try
-            Dim Req As New HttpRequestMessage(HttpMethod.Post, U)
-            Req.Content = New StringContent(Body, Encoding.UTF8, "application/json")
-            Req.Headers.TryAddWithoutValidation("Authorization", "Bearer " & ApiKey)
-            Using Tcs As New CancellationTokenSource(TimeSpan.FromSeconds(25))
-                Dim Rs = Client.SendAsync(Req, Tcs.Token).GetAwaiter().GetResult()
-                Resp = Rs.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                If Not Rs.IsSuccessStatusCode Then
-                    Dim Tip As String = ""
-                    Select Case CInt(Rs.StatusCode)
-                        Case 401, 403
-                            Tip = "（鉴权失败：检查 API Key。）"
-                        Case 402
-                            Tip = "（账号余额不足。）"
-                        Case 429
-                            Tip = "（QPS 超限，等几秒再试。）"
-                        Case 404
-                            Tip = "（这个地址没有搜索接口，可能配的是中转站。）"
-                    End Select
-                    Return "搜索失败：HTTP " & CInt(Rs.StatusCode) & " " & Shorten(Resp, 200) & Tip
-                End If
+            Dim Cli As HttpClient = Client
+            If Cli Is Nothing Then
+                RebuildClient()
+                Cli = Client
+            End If
+            Using Req As New HttpRequestMessage(HttpMethod.Post, U)
+                Req.Content = New StringContent(Body, Encoding.UTF8, "application/json")
+                Req.Headers.TryAddWithoutValidation("Authorization", "Bearer " & ApiKey)
+                Using Tcs As New CancellationTokenSource(TimeSpan.FromSeconds(25))
+                    Using Rs = Cli.SendAsync(Req, Tcs.Token).GetAwaiter().GetResult()
+                        Resp = Rs.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                        If Not Rs.IsSuccessStatusCode Then
+                            Dim Tip As String = ""
+                            Select Case CInt(Rs.StatusCode)
+                                Case 401, 403
+                                    Tip = "（鉴权失败：检查 API Key。）"
+                                Case 402
+                                    Tip = "（账号余额不足。）"
+                                Case 429
+                                    Tip = "（QPS 超限，等几秒再试。）"
+                                Case 404
+                                    Tip = "（这个地址没有搜索接口，可能配的是中转站。）"
+                            End Select
+                            Return "搜索失败：HTTP " & CInt(Rs.StatusCode) & " " & Shorten(Resp, 200) & Tip
+                        End If
+                    End Using
+                End Using
             End Using
         Catch ex As Exception
             Dim T As Exception = If(ex.InnerException IsNot Nothing, ex.InnerException, ex)
@@ -3849,7 +5250,7 @@ Public Class AiPlusPlugin
         For Each M In Metas
             If M.Enabled Then Enabled += 1
         Next
-        Sb.Append("实例「").Append(Inst.Name).Append("」的 mods：").Append(All.Length).Append(" 个文件（启用 ").Append(Enabled).Append(" / 禁用 ").Append(All.Length - Enabled).Append("）")
+        Sb.Append("实例「").Append(Inst.Name).Append("」的 mods：").Append(All.Length).Append(" 个文件（已解析 ").Append(Metas.Count).Append(" 个：启用 ").Append(Enabled).Append(" / 禁用 ").Append(Metas.Count - Enabled).Append("）")
         If All.Length > Limit Then Sb.Append("，只解析了前 ").Append(Limit).Append(" 个")
         Sb.Append(Environment.NewLine).Append("----------------------------------------").Append(Environment.NewLine)
 
@@ -3857,6 +5258,7 @@ Public Class AiPlusPlugin
         Dim NoMeta As New List(Of String)
 
         For Each M In Metas
+            If Not M.Enabled Then Continue For
             If String.IsNullOrWhiteSpace(M.ModId) Then
                 NoMeta.Add(M.FileName)
             Else
@@ -3887,9 +5289,10 @@ Public Class AiPlusPlugin
             End If
         Next
 
-        ' 依赖检查：只比对本实例的 jar，所以「缺」就是真的没装
+        ' 依赖检查：只比对已启用的 jar，避免禁用的 .disabled 误掩盖缺前置或误报重复
         Dim Missing As New List(Of String)
         For Each M In Metas
+            If Not M.Enabled Then Continue For
             For Each D In M.Deps
                 If Not ById.ContainsKey(D) Then
                     Dim Line As String = D & "  ← " & If(M.ModName.Length > 0, M.ModName, M.ModId) & "（" & M.FileName & "）"
@@ -3964,18 +5367,34 @@ Public Class AiPlusPlugin
         End If
 
         Dim CrashPath As String = ""
+        Dim CrashTime As Date = Date.MinValue
         Dim LogPath As String = ""
+        Dim LogTime As Date = Date.MinValue
         Try
             Dim L = Host.ListLogs()
             If L IsNot Nothing Then
                 For Each F In L
                     Dim P As String = If(F.Path, "")
-                    If P.StartsWith("crash-reports", StringComparison.OrdinalIgnoreCase) AndAlso CrashPath.Length = 0 Then CrashPath = P
-                    If P.StartsWith("logs", StringComparison.OrdinalIgnoreCase) AndAlso P.EndsWith("latest.log", StringComparison.OrdinalIgnoreCase) Then LogPath = P
+                    If P.StartsWith("crash-reports", StringComparison.OrdinalIgnoreCase) Then
+                        If CrashPath.Length = 0 OrElse F.ModifiedAt > CrashTime Then
+                            CrashPath = P
+                            CrashTime = F.ModifiedAt
+                        End If
+                    End If
+                    If P.StartsWith("logs", StringComparison.OrdinalIgnoreCase) AndAlso P.EndsWith("latest.log", StringComparison.OrdinalIgnoreCase) Then
+                        LogPath = P
+                        LogTime = F.ModifiedAt
+                    End If
                 Next
                 If LogPath.Length = 0 Then
                     For Each F In L
-                        If If(F.Path, "").StartsWith("logs", StringComparison.OrdinalIgnoreCase) Then LogPath = F.Path
+                        Dim P As String = If(F.Path, "")
+                        If P.StartsWith("logs", StringComparison.OrdinalIgnoreCase) Then
+                            If LogPath.Length = 0 OrElse F.ModifiedAt > LogTime Then
+                                LogPath = P
+                                LogTime = F.ModifiedAt
+                            End If
+                        End If
                     Next
                 End If
             End If
@@ -4102,7 +5521,7 @@ Public Class AiPlusPlugin
             Dim Dir As String = NotesDir()
             Dim DirFull As String = Path.GetFullPath(Dir)
             Dim Full As String = Path.GetFullPath(Path.Combine(DirFull, Nm))
-            If Not Full.StartsWith(DirFull, StringComparison.OrdinalIgnoreCase) Then
+            If Not Full.StartsWith(DirFull.TrimEnd("\"c) & "\", StringComparison.OrdinalIgnoreCase) Then
                 Return "拒绝：目标路径不在 notes 目录内。"
             End If
             Directory.CreateDirectory(DirFull)
@@ -4127,9 +5546,6 @@ Public Class AiPlusPlugin
         If Not (Low.StartsWith("https://") OrElse Low.StartsWith("http://")) Then
             Return "拒绝：只允许 http/https 链接。"
         End If
-        If Low.Contains("file:") OrElse Low.StartsWith("javascript:") OrElse Low.StartsWith("data:") Then
-            Return "拒绝：不允许该协议。"
-        End If
         Host.OpenUrl(U)
         Return "已用系统浏览器打开：" & U
     End Function
@@ -4153,6 +5569,7 @@ Public Class AiPlusPlugin
     Private Const CfMirrorApi As String = "https://mod.mcimirror.top/curseforge/v1"
     Private Const CfMirrorHost As String = "mod.mcimirror.top"
     Private Const CurseForgeGameId As Integer = 432 'Minecraft
+    Private ReadOnly CfSync As New Object()
     Private CfClient As HttpClient
 
     ''' <summary>把 CurseForge / 其 CDN 的地址换成国内镜像的等价地址（与启动器自己的做法一致）。</summary>
@@ -4265,35 +5682,41 @@ Public Class AiPlusPlugin
     ''' <summary>实际发请求的那一层。地址只能来自本文件里的两个常量前缀。</summary>
     Private Function CfHttpGet(FullUrl As String, Key As String, ByRef Err As String) As String
         Err = ""
-        If CfClient Is Nothing Then
-            CfClient = New HttpClient()
-            CfClient.Timeout = TimeSpan.FromSeconds(30)
-        End If
+        Dim Cli As HttpClient
+        SyncLock CfSync
+            If CfClient Is Nothing Then
+                CfClient = New HttpClient()
+                CfClient.Timeout = TimeSpan.FromSeconds(30)
+            End If
+            Cli = CfClient
+        End SyncLock
         Try
-            Dim Req As New HttpRequestMessage(HttpMethod.Get, FullUrl)
-            If Key.Length > 0 Then Req.Headers.Add("x-api-key", Key)
-            Req.Headers.Add("Accept", "application/json")
-            Req.Headers.Add("User-Agent", "PCLHarness-AiPlus")
-            Dim Resp As HttpResponseMessage = CfClient.SendAsync(Req).GetAwaiter().GetResult()
-            Dim Code As Integer = CInt(Resp.StatusCode)
-            Dim Body As String = Resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            If Code = 403 Then
-                Err = "403：Key 无效或没有权限"
-                Return Nothing
-            End If
-            If Code = 404 Then
-                Err = "404：项目或文件不存在"
-                Return Nothing
-            End If
-            If Code = 429 Then
-                Err = "429：请求太频繁，稍等再试"
-                Return Nothing
-            End If
-            If Code < 200 OrElse Code >= 300 Then
-                Err = "HTTP " & Code & "：" & Shorten(Body, 140)
-                Return Nothing
-            End If
-            Return Body
+            Using Req As New HttpRequestMessage(HttpMethod.Get, FullUrl)
+                If Key.Length > 0 Then Req.Headers.Add("x-api-key", Key)
+                Req.Headers.Add("Accept", "application/json")
+                Req.Headers.Add("User-Agent", "PCLHarness-AiPlus")
+                Using Resp As HttpResponseMessage = Cli.SendAsync(Req).GetAwaiter().GetResult()
+                    Dim Code As Integer = CInt(Resp.StatusCode)
+                    Dim Body As String = Resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    If Code = 403 Then
+                        Err = "403：Key 无效或没有权限"
+                        Return Nothing
+                    End If
+                    If Code = 404 Then
+                        Err = "404：项目或文件不存在"
+                        Return Nothing
+                    End If
+                    If Code = 429 Then
+                        Err = "429：请求太频繁，稍等再试"
+                        Return Nothing
+                    End If
+                    If Code < 200 OrElse Code >= 300 Then
+                        Err = "HTTP " & Code & "：" & Shorten(Body, 140)
+                        Return Nothing
+                    End If
+                    Return Body
+                End Using
+            End Using
         Catch ex As Exception
             Dim T As Exception = If(ex.InnerException IsNot Nothing, ex.InnerException, ex)
             Err = "连不上 " & HostNameOf(FullUrl) & "（" & T.Message & "）"
@@ -5579,7 +7002,11 @@ Public Class AiPlusPlugin
         If Host Is Nothing Then Return
         Try
             Host.RunInUi(Sub()
-                             If StatusText IsNot Nothing Then StatusText.Text = S
+                             If String.IsNullOrEmpty(S) Then
+                                 UpdateStatus()
+                             ElseIf StatusText IsNot Nothing Then
+                                 StatusText.Text = S
+                             End If
                          End Sub)
         Catch ex As Exception
         End Try
